@@ -67,7 +67,7 @@
 
 - 主分支：`main`
 - 仓库只保存源码、工程配置与文档；编译产物和大体积工具资料不入库。
-- 远程仓库：GitHub（`tong8853/yuqian-stm32f4`，私有），`origin` 已关联，默认推送 `main`
+- 远程仓库：GitHub（`tong8853/yuqian-stm32f4`，公开），`origin` 已关联，默认推送 `main`
 - 自动快照：本机 Windows 计划任务 `Yuqian_AutoGitPush` 每 10 分钟检查一次工作区，有改动则自动
   `git add -A && git commit && git push`（脚本 `.workbuddy/autopush.sh`，日志 `.git/autopush.log`）。
   该任务重复周期为 3 天，到期自动停止。

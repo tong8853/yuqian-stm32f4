@@ -174,19 +174,14 @@
 #define SEARCH_REST_MS      300     /* 重启前短停 300ms */
 
 /* ---------- 横线 / 终点判别（111 三路全黑） ----------
-  * ★ 死区标定后重调（19:35）：380/420 原本低于门限 → 车在横线上其实是停着等探测，
-  *   CROSS_STOP_MS 500 很容易误判成终点。现在抬到 500/540（切片 5/8 拍，实测连续）。 */
-#define CROSS_SLOW_LEFT     500     /* 慢速通过横线：切片 5/8 拍 */
-#define CROSS_SLOW_RIGHT    540
-#define CROSS_WIGGLE_AMP    150     /* 微小摆头：让探头横向扫，探测横线边界 */
-#define CROSS_WIGGLE_MS     40
-#define CROSS_STOP_MS       500     /* ① 111 持续 500ms 仍全黑（带子极厚）→ 直接判终点 */
-/* ② 穿过横线后摆头搜索的时限：3600 → 900（19:40 用户要求，缩到 1/4）。
- *   原地转角速度实测 ≈108°/s → 900ms ≈ 扫 97°。
- *   直角弯的线在侧面 90° → 刚好够；折返角（134°）方向不对，但折返角走的是
- *   LINE_END（000 线尾）那条路，不经过 CROSS_PROBE，不受影响。
- *   若实车在直角弯处被误判终点 → 抬回 1500（约 162°）留余量。 */
-#define CROSS_PROBE_MS      30
+  * ★ 20:05 改方案：111 时不再慢速直行 + 微摆头，改为「延续 last_dir 转弯方向」，
+  *   转到灯变化为止（详见 move_cross）。CROSS_SLOW_* / CROSS_WIGGLE_* 随之废弃。 */
+#define CROSS_TURN_OUTER     1000   /* 外轮满速推 */
+#define CROSS_TURN_REV       500    /* 内轮反向拉：500 → 切片 5/8 拍，实测连续 */
+#define CROSS_STOP_MS       40     /* ① 111 持续 500ms 仍全黑（带子极厚 / 方向猜错）→ 判终点 */
+/* ② 转出横线进入 000 后的找线时限。20:05：原值 30（用户手改）会让直角弯必然误判终点
+ *   —— 车转出横线只给 30ms 找线。改为 1000，与直角弯档扫角 SEARCH_SPIN_MS_CROSS 对齐。 */
+#define CROSS_PROBE_MS      1000
 #define STOP_RECOVER        0       /* 1 = 停机后重新压到线则恢复循迹（调试用） */
 
 /* ---------- 捕获软着陆（刚找回线，别立刻猛打方向又冲出去） ---------- */
@@ -624,18 +619,32 @@ static void move_search(ctx_t *g, int16_t *left, int16_t *right)
 }
 
 /**
-  * @brief  ST_CROSS：111 三路全黑。慢速前进 + 微小摆头
-  *         · 直角弯前的横线：摆头会让某一侧探头先读到白（横线有边界），
-  *           随后进入 000 → 原地转找线，一定能找到 → 继续循迹
-  *         · 终点厚带：摆头扫不出边界，或穿过后 2.5s 仍找不到线 → ST_STOP
+  * @brief  ST_CROSS：111 三路全黑。★ 20:05 改为「延续上一个转弯方向」
+  *         111 = 车头压在横线上，直角弯的线马上要在侧面 → 不该再慢速直行穿过去
+  *         再回头搜索（绕远），而是直接按 last_dir 朝线所在侧转，直到灯变化为止。
+  *         「灯的亮灭一旦变化就回到正常循环」由状态机天然保证：每周期 state_update()
+  *         都按最新读数决定状态，111 一消失立刻转 ST_TRACK / ST_GAP / ST_SEARCH。
+  *         · 直角弯：转向中探头排扫出横线边缘 → 读到线 → 直接进 ST_TRACK，零搜索
+  *         · 终点厚带：转满 CROSS_STOP_MS 仍全黑 → ST_STOP（兜底仍在）
+  *         ⚠ last_dir 是「最近一次非零偏差方向」：若车是直行(010)压上横线，
+  *           last_dir 是历史值，方向可能猜错 → 猜错时转满 500ms 判终点停车。
   */
 static void move_cross(ctx_t *g, int16_t *left, int16_t *right)
 {
-    uint8_t phase = (uint8_t)(((g->cnt - 1) / MS2CYC(CROSS_WIGGLE_MS)) & 1);
-    int16_t wig   = (phase == 0) ? (int16_t)CROSS_WIGGLE_AMP : (int16_t)(-CROSS_WIGGLE_AMP);
+    int8_t dir = (g->last_dir != 0) ? g->last_dir : 1;
 
-    *left  = clamp_speed((int16_t)(CROSS_SLOW_LEFT  + wig));
-    *right = clamp_speed((int16_t)(CROSS_SLOW_RIGHT - wig));
+    if (dir > 0)                    /* 线在右 → 右转 → 右轮是内轮 */
+    {
+        *left  = CROSS_TURN_OUTER;
+        *right = 0;
+        g_rev_r = CROSS_TURN_REV;   /* 内轮反向拉：走 g_rev 机制，由 actuate 切片兑现 */
+    }
+    else                            /* 线在左 → 左转 → 左轮是内轮 */
+    {
+        *left  = 0;
+        *right = CROSS_TURN_OUTER;
+        g_rev_l = CROSS_TURN_REV;
+    }
 }
 
 /**

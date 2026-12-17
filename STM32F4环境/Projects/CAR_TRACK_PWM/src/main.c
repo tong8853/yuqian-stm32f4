@@ -20,7 +20,8 @@
   *   1. 记忆变量由 4 套（last_side / last_sensor / trend / trend_age）合并为
   *      last_e（最后有效偏差，5 档刻度本身就等价于半格位置）+ last_dir（最近非零方向）
   *   2. 000 由「四层 if 链」改为 GAP → SEARCH 两个状态，升级条件 = 周期数
-  *   3. 急弯 |e|=2 持续 80ms → 两轮反向原地转（双轮前驱，转弯半径≈0）
+  *   3. 急弯 |e|=2 持续 80ms → 两轮反向原地转（双轮前驱，转弯半径≈0）；
+  *      比例差速时内轮**允许反转**（REVERSE_TURN_ENABLE），外推内拉，半径约减半
   *   4. 111 不再直接停车：慢速 + 微摆头探测；穿过横线后若摆头搜索 2.5s 仍找不到线
   *      → 判终点厚带停车（直角弯前的横线后面有线，一定能搜到）
   *   5. 传感器 3 次多数表决抗抖动；所有时间参数经 MS2CYC() 统一两种模式
@@ -80,6 +81,20 @@
 /* ---------- 急弯：两轮反向原地转（转弯半径≈0） ---------- */
 #define SHARP_HOLD_MS       80      /* |e|=2 连续 80ms 仍未回正 → 判急弯 */
 #define SPIN_SPEED          750     /* 原地转轮速（千分比） */
+
+/* ---------- 内轮反转差速（2026-12-17 18:16 新增）----------
+  * 旧版比例差速把内轮硬钳到 0：内轮最多停转、绝不反转 → 半径大，急弯转不过去，
+  * 只能等 sharp_cnt 攒够 50~150ms 才进原地转，白白错过时机。
+  * 现在内轮允许反转：外轮推、内轮反向拉，转弯半径随反转量近似线性减小。
+  *   · e=±2 普通弯：外 1000 / 内 -300（旧版是 1000 / 200），半径约减半
+  *   · 蛇形弯反转量单独给小值并单独限幅，防左右来回翻时甩尾
+  *   · 软着陆期（刚找回线）反转量减半，避免一压线就猛打
+  * REVERSE_TURN_ENABLE = 0 → 内轮钳回 0，行为与改动前完全一致（对照 hex） */
+#define REVERSE_TURN_ENABLE  1
+#define INNER_REVERSE_GAIN   250    /* 每档 |e| 内轮额外反转量（千分比） */
+#define INNER_REVERSE_MAX    500    /* 普通弯内轮反转上限（别太猛，否则变原地打转） */
+#define SERP_REVERSE_GAIN    100    /* 蛇形档每档额外反转量（小一点，防甩尾） */
+#define SERP_INNER_REV_MAX   250    /* 蛇形档内轮反转上限 */
 
 /* ---------- 蛇形弯专用（左右来回翻时） ---------- */
 #define SERP_LEFT           380     /* 蛇形档基准：比 SLOW 更慢，留足换向时间 */
@@ -360,7 +375,7 @@ static void move_track(ctx_t *g, int8_t e, int16_t *left, int16_t *right)
         return;
     }
 
-    /* 缓弯 / 直行：比例差速，只减速不反转；软着陆期 KP 减半 + 限速 */
+    /* 缓弯 / 直行：比例差速；软着陆期 KP 减半 + 限速 */
     kp  = (g->soft_cnt > 0) ? (int16_t)(KP_TURN / 2) : (int16_t)KP_TURN;
     lim = (g->soft_cnt > 0) ? (int16_t)SOFT_MAX_SPEED : (int16_t)MOTOR_TIM_PWM_MAX;
 
@@ -369,8 +384,35 @@ static void move_track(ctx_t *g, int8_t e, int16_t *left, int16_t *right)
 
     if (*left  > lim) *left  = lim;
     if (*right > lim) *right = lim;
-    if (*left  < 0)   *left  = 0;
+
+#if REVERSE_TURN_ENABLE
+    {
+        /* 内轮反转：外轮推 + 内轮反向拉 → 转弯半径随反转量近似线性减小 */
+        int16_t rev_gain = INNER_REVERSE_GAIN;
+        int16_t rev_max  = INNER_REVERSE_MAX;
+        int16_t rev;
+        int8_t  ae = (int8_t)((e < 0) ? -e : e);
+
+#if CURVE_ADAPT_ENABLE
+        if (g->flip_score >= ADAPT_FLIP_THR)        /* 蛇形弯：反转量和上限都收小 */
+        {
+            rev_gain = SERP_REVERSE_GAIN;
+            rev_max  = SERP_INNER_REV_MAX;
+        }
+#endif
+        if (g->soft_cnt > 0) rev_gain = (int16_t)(rev_gain / 2);   /* 刚找回线别猛打 */
+
+        rev = (int16_t)(rev_gain * ae);
+        if      (e > 0) *right = (int16_t)(*right - rev);   /* 线在右 → 右转 → 右轮是内轮 */
+        else if (e < 0) *left  = (int16_t)(*left  - rev);   /* 线在左 → 左转 → 左轮是内轮 */
+
+        if (*left  < -rev_max) *left  = (int16_t)(-rev_max);
+        if (*right < -rev_max) *right = (int16_t)(-rev_max);
+    }
+#else
+    if (*left  < 0)   *left  = 0;      /* 旧行为：内轮只减速不反转 */
     if (*right < 0)   *right = 0;
+#endif
 }
 
 /**

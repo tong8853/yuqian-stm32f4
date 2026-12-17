@@ -189,7 +189,13 @@
     - `ST_CROSS` 111（三路全黑）**不再直接停车**：慢速 `380/420` + 微摆头 `CROSS_WIGGLE_AMP 150`。判终点两条：① 111 持续 `CROSS_STOP_MS 500` 仍全黑 → 停；② 穿过横线后摆头搜索 `CROSS_PROBE_MS 2500` 仍无线 → 停（直角弯前横线后面有线，一定能搜到）；`probe_cnt` 在找回线时清零
     - `ST_EDGE` 101 两侧压线按 `last_dir` 温和靠线；`ST_STOP` 终点停机（`STOP_RECOVER 1` 调试可恢复）
     - 从 000/111/101 找回线时 `SOFT_HOLD_MS 150` 软着陆（KP 减半 + 限速 800）
-    - hex：`CAR_TRACK_PWM.hex`（连续 PWM，Code=3716）、`CAR_TRACK_PWM_PULSE.hex`（`CTRL_MODE 1`，Code=3704），均 0E0W
+    - **★ 2026-12-17 17:55 曲率自适应降速 `CURVE_ADAPT_ENABLE 1`**（纯软件补偿，关掉=改动前行为）。实测**线宽 1cm / 探头间距 1.75cm**：探头排与黑线夹角 θ 时相邻探头投影间距 = `1.75·cosθ`，θ<15° 时仍 > 线宽 → `110`/`011` 不出现，偏差只有 0/±2 三档；θ≳30° 才会出现 `e=±1`
+      - `adapt_update()`：偏差活动度漏积分器 `score = score - (score>>5) + 16·|e|`（回正后约 270ms 才回升）+ 左右翻转分 `flip_score`（每次翻转 +40、每周期 −1，≥80 判蛇形）
+      - 三档基准：活动度 <30 → 满速 900/1000；≥30 → 中速 `ADAPT_MID 700/780`；≥110 或翻转分≥80 → 慢速 `SLOW 450/500`。**降速立即生效、回升走斜坡** `ADAPT_ACCEL_STEP 6`/周期（450→900 约 750ms）
+      - 离开 `ST_TRACK`（盲区/搜索/横线）期间强制慢速档 + 活动度下限 110，回来后从慢速斜坡回升
+      - `e=±1` 只在车身歪 ≈30° 以上才出现 → 自适应档下按急弯处理（不再只认 |e|=2）；`SHARP_HOLD_MS_EFF` 80→**50** 更早进原地转
+      - hex：`CAR_TRACK_PWM.hex`（自适应开，Code=3996）、`CAR_TRACK_PWM_NO_ADAPT.hex`（自适应关，Code=3776，A/B 对照）、`CAR_TRACK_PWM_PULSE.hex`（自适应+脉冲，Code=3988），均 0E0W
+    - hex（改动前）：`CAR_TRACK_PWM.hex`（连续 PWM，Code=3716）、`CAR_TRACK_PWM_PULSE.hex`（`CTRL_MODE 1`，Code=3704）
   - 旧版（12-16 ~ 12-17 09:50）的 `gap_walk`/`fwd_scan`/`lost_spin`/`CALC_GAP_DIR`/`GAP_TUNE_LEVEL`/`STATE_PREDICT_ENABLE`/`LOST_RESTART_ENABLE` 已在重构中废弃，细节见 `backup/main_legacy_20261217.c`
   - 不能直接用旧脚做硬件 PWM 的原因：PA4/PD6/PD7 在 F407 无定时器复用（仅 PB7=TIM4_CH2）
   - 自检开关 `CAR_TEST_MODE`（`main.c`）：0=循迹；1=电机方向自检：前进 2s → 停 1s → 后退 2s → 停 1s 循环（前进查 CH1/CH3，后退查 CH2/CH4，车要架空）。对应 hex：`Objects/CAR_TRACK_PWM_MOTOR_TEST.hex`；正式：`Objects/CAR_TRACK_PWM.hex`
@@ -257,3 +263,4 @@
 | 2026-12-16 18:50 | **新建 `Projects/CAR_TRACK_PID`**（用户要求「借鉴虚拟传感器/状态机预测/增量式PID，用定时器重做」）：新增 `line_sensor` / `pid` / `timer_ctrl` 三个模块，控制帧改 TIM7 定时器中断 5ms，电机仍 TIM3 硬件 PWM；编译 0E0W，Code=5224，hex=`Objects/CAR_TRACK_PID.hex`。MPU6050 角速度内环暂未接入 |
 | 2026-12-17 09:50 | 用户问「有没有解决全 0 的状态（三路都没检测到黑线）」→ 复核 `000` 分支，确认四层分级处理已存在（缝隙盲区定向蛇行 400ms → 前进摆头 2s → 捕获软着陆 → 原地旋转摆头），但发现两个残留漏洞并修复：① 6s 超时只 `Stop()`，车静止则探头永远 000 = **永久死停** → 新增 `LOST_RESTART_ENABLE 1`，短停 300ms 后 `lost_cnt` 拉回第 ④ 层起点并反向重启搜索（脉冲模式 3 步）；② 状态机预测只用在 ①② 层，第 ④ 层初始方向仍用旧 `last_side` → 统一改 `CALC_GAP_DIR()`。另加计数饱和防回绕、捕获时清 `rest_cnt`。四份 hex 全部重编 0E0W：3716（默认）/ 3728（强档）/ 3728（脉冲）/ 3436（NO_PREDICT）；source 恢复 STATE_PREDICT 1 / TUNE 1 / CTRL 0 |
 | 2026-12-17 17:35 | **CAR_TRACK_PWM main.c 整体重构**（用户：「黑线宽度小于两路间距、三路红外、双轮前驱、急弯要两轮一起转、111 可能是直角弯前横线不是终点、终点是厚黑带」）：新架构 = `SENSE_TAB[Track_Read()]` 查表解码（8 种组合全覆盖）+ 6 状态显式状态机 + 执行层（连续 PWM / 脉冲步进共用决策层）。记忆变量 4 套合并为 `last_e`+`last_dir`；急弯 `|e|=2` 持续 80ms → **两轮反向原地转**（半径≈0）；111 改为慢速+微摆头探测，判终点两条（111 持续 500ms 全黑 / 穿过横线后摆头搜索 2.5s 仍无线）；传感器 3 次多数表决；`MS2CYC()` 统一两种模式的时间参数。旧版备份 `backup/main_legacy_20261217.c` + `Objects/legacy/`。hex 0E0W：3716（默认）/ 3704（PULSE） |
+| 2026-12-17 17:56 | 用户指出「110/011 永远不会出现」讲绝对了（探头排不垂直于黑线时会出现）→ **修正认知**：探头排与黑线夹角 θ 时相邻探头投影间距 = `1.75·cosθ`，θ<15° 仍 > 线宽 1cm（不出现），θ≳30° 才出现 `e=±1`，θ=90° 三路同时压线=111。结论从「永远不出现」改为「正常循迹不出现，e=±1 = 车身已歪 ≈30° 以上的严重偏航信号」，并据此在自适应档把 `e=±1` 也按急弯处理。同时落地**曲率自适应降速** `CURVE_ADAPT_ENABLE`（活动度漏积分器 + 翻转分，三档基准，降速立即/回升斜坡，`SHARP_HOLD_MS` 80→50）。hex 0E0W：3996（自适应）/ 3776（NO_ADAPT 对照）/ 3988（自适应+脉冲） |

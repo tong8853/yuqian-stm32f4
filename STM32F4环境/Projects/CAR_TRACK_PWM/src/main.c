@@ -24,6 +24,11 @@
   *   4. 111 不再直接停车：慢速 + 微摆头探测；穿过横线后若摆头搜索 2.5s 仍找不到线
   *      → 判终点厚带停车（直角弯前的横线后面有线，一定能搜到）
   *   5. 传感器 3 次多数表决抗抖动；所有时间参数经 MS2CYC() 统一两种模式
+  *   6. 曲率自适应降速（CURVE_ADAPT_ENABLE）：实测线宽 1cm < 探头间距 1.75cm。
+  *      探头排与黑线夹角 θ 时相邻探头投影间距 = 1.75·cosθ：正常循迹（θ<15°）下
+  *      110/011 不会出现，偏差只有 0/±2 三档；e=±1 一旦出现说明车身已歪 ≈30° 以上。
+  *      缺的信息用时间补：偏差活动度（漏积分器）+ 左右翻转频率 → 估曲率 → 选基准速度；
+  *      降速立即生效，回升走斜坡（防出弯瞬间满速冲进下一弯）；e=±1 也按急弯处理
   *
   * ★ 接线见同目录 CAR_TRACK_PWM_引脚连接.md ★
   *   电机  P8-8~11 = PC6~PC9（TIM3 CH1~4，1kHz，低有效，CCR = 拉低占比 0~1000）
@@ -98,6 +103,33 @@
 #define SOFT_HOLD_MS        150
 #define SOFT_MAX_SPEED      800
 
+/* ---------- 曲率自适应降速（2026-12-17 17:55 新增，纯软件补偿） ----------
+  * 硬件事实：线宽 1cm < 探头间距 1.75cm。探头排与黑线夹角 θ 时，相邻探头的
+  * 投影间距 = 1.75·cosθ，所以正常循迹（θ < 15°）下 110/011 不会出现，
+  * 偏差只有 0 / ±2 三档，没有中间档可用来做「缓弯温和修正」。
+  * 缺的信息用「时间」补：最近偏差活动度 + 左右翻转频率 → 估曲率 → 选基准速度。
+  *   · 降速立即生效（看到偏差那一帧就慢下来），回升走斜坡（防出弯瞬间满速冲进下一弯）
+  *   · 蛇形弯 = 左右来回翻 → flip_score 高 → 强制慢速档
+  *   · e=±1 只在车身歪 ≈30° 以上时才出现 → 视为严重偏航，直接按急弯处理
+  * CURVE_ADAPT_ENABLE = 0 时行为与改动前完全一致（对照 hex） */
+#define CURVE_ADAPT_ENABLE  1
+#define ADAPT_MID_LEFT      700     /* 中速档基准（进入弯道） */
+#define ADAPT_MID_RIGHT     780
+#define ADAPT_ACCEL_STEP    6       /* 每周期回升步长（千分比）：450→900 约 750ms */
+#define ADAPT_SCORE_STEP    16      /* 每周期每档 |e| 贡献的活动度 */
+#define ADAPT_SCORE_SHIFT   5       /* 衰减：score = score*31/32，回正后约 270ms 才回升 */
+#define ADAPT_THR_MID       30      /* 活动度 ≥ 30 → 中速档（|e|=2 一帧即触发） */
+#define ADAPT_THR_SLOW      110     /* 活动度 ≥ 110 → 慢速档（约连续 40ms 偏差） */
+#define ADAPT_FLIP_STEP     40      /* 每次左右翻转加 40，每周期衰减 1（约 400ms 记忆） */
+#define ADAPT_FLIP_THR      80      /* 翻转分 ≥ 80（2 次翻转内）→ 判蛇形，强制慢速 */
+#define ADAPT_SCORE_FLOOR   110     /* 离开 ST_TRACK 期间活动度下限，回来后从慢速起步 */
+
+#if CURVE_ADAPT_ENABLE
+#define SHARP_HOLD_MS_EFF   50      /* 自适应开启：更早介入原地转（等效多留 30ms） */
+#else
+#define SHARP_HOLD_MS_EFF   SHARP_HOLD_MS
+#endif
+
 /* ---------- 传感器 ---------- */
 #define SENSOR_VOTES        3       /* 每周期采样次数（奇数），多数表决抗抖动 */
 
@@ -150,6 +182,13 @@ typedef struct {
     uint16_t spin_cnt;     /* 单向已转周期数 */
     uint8_t  rest_cnt;     /* 搜索超时后的短停周期数 */
     uint16_t probe_cnt;    /* 穿过横线后的终点探测剩余周期数（>0 表示正在探测） */
+#if CURVE_ADAPT_ENABLE
+    uint16_t score;        /* 偏差活动度（漏积分器）：越大 = 弯越急 */
+    uint8_t  flip_score;   /* 左右翻转分：越大 = 越像蛇形弯 */
+    int8_t   last_sign;    /* 上一次非零偏差符号（0 = 还没有） */
+    int16_t  base_l;       /* 当前基准左轮（已走斜坡） */
+    int16_t  base_r;
+#endif
 } ctx_t;
 
 #if CAR_TEST_MODE == 0
@@ -186,13 +225,87 @@ static int16_t clamp_speed(int16_t v)
     return v;
 }
 
+#if CURVE_ADAPT_ENABLE
+/**
+  * @brief  曲率自适应：按「偏差活动度 + 左右翻转频率」选基准速度
+  *         降速立即生效，回升走斜坡；结果写回 g->base_l / g->base_r
+  */
+static void adapt_update(ctx_t *g, int8_t e)
+{
+    int16_t  target_l, target_r;
+    uint16_t act;
+    uint8_t  ae = (uint8_t)((e < 0) ? -e : e);
+
+    /* 漏积分器：有偏差就涨，回正后按 31/32 缓慢衰减（保持约 270ms 的记忆） */
+    g->score = (uint16_t)(g->score - (g->score >> ADAPT_SCORE_SHIFT)
+                          + (uint16_t)(ADAPT_SCORE_STEP * ae));
+
+    /* 左右翻转 = 蛇形弯特征 */
+    if (e != 0)
+    {
+        int8_t sign = (int8_t)((e > 0) ? 1 : -1);
+        if (g->last_sign != 0 && sign != g->last_sign)
+        {
+            uint16_t f = (uint16_t)(g->flip_score + ADAPT_FLIP_STEP);
+            g->flip_score = (uint8_t)((f > 255) ? 255 : f);
+        }
+        g->last_sign = sign;
+    }
+    if (g->flip_score > 0) g->flip_score--;
+
+    act = g->score;
+
+    if (act >= ADAPT_THR_SLOW || g->flip_score >= ADAPT_FLIP_THR)
+    {
+        target_l = SLOW_LEFT;    target_r = SLOW_RIGHT;     /* 慢速档：蛇形 / 急弯 */
+    }
+    else if (act >= ADAPT_THR_MID)
+    {
+        target_l = ADAPT_MID_LEFT; target_r = ADAPT_MID_RIGHT;   /* 中速档：进弯 */
+    }
+    else
+    {
+        target_l = BASE_LEFT;    target_r = BASE_RIGHT;     /* 直道：满速 */
+    }
+
+    /* 降速立即生效；回升走斜坡，避免出弯瞬间满速 */
+    g->base_l = (target_l < g->base_l) ? target_l
+             : ((int16_t)(g->base_l + ADAPT_ACCEL_STEP) < target_l
+                ? (int16_t)(g->base_l + ADAPT_ACCEL_STEP) : target_l);
+    g->base_r = (target_r < g->base_r) ? target_r
+             : ((int16_t)(g->base_r + ADAPT_ACCEL_STEP) < target_r
+                ? (int16_t)(g->base_r + ADAPT_ACCEL_STEP) : target_r);
+}
+#endif /* CURVE_ADAPT_ENABLE */
+
 /**
   * @brief  ST_TRACK：比例差速；急弯（|e|=2 持续 SHARP_HOLD_MS）→ 两轮反向原地转
   */
 static void move_track(ctx_t *g, int8_t e, int16_t *left, int16_t *right)
 {
     int16_t kp, lim;
+    int16_t base_l = BASE_LEFT;
+    int16_t base_r = BASE_RIGHT;
 
+#if CURVE_ADAPT_ENABLE
+    adapt_update(g, e);
+    base_l = g->base_l;
+    base_r = g->base_r;
+#endif
+
+#if CURVE_ADAPT_ENABLE
+    /* 1cm 线 / 1.75cm 间距：探头排与黑线夹角 θ 时，相邻探头的投影间距 = 1.75·cosθ。
+       正常循迹（θ < 15°）投影间距仍 > 线宽，110/011 不会出现；
+       一旦出现 e=±1，说明车身已歪了约 30° 以上 → 按急弯处理，别再等 */
+    if (e != 0)
+    {
+        if (g->sharp_cnt < 255) g->sharp_cnt++;
+    }
+    else
+    {
+        g->sharp_cnt = 0;
+    }
+#else
     if (e == 2 || e == -2)
     {
         if (g->sharp_cnt < 255) g->sharp_cnt++;
@@ -201,8 +314,9 @@ static void move_track(ctx_t *g, int8_t e, int16_t *left, int16_t *right)
     {
         g->sharp_cnt = 0;
     }
+#endif
 
-    if (g->sharp_cnt >= MS2CYC(SHARP_HOLD_MS))
+    if (g->sharp_cnt >= MS2CYC(SHARP_HOLD_MS_EFF))
     {
         /* 急弯：两轮反向 → 转弯半径≈0，探头原地扫向线所在侧 */
         if (e > 0) { *left =  SPIN_SPEED; *right = -SPIN_SPEED; }   /* 线在右 → 右转 */
@@ -214,8 +328,8 @@ static void move_track(ctx_t *g, int8_t e, int16_t *left, int16_t *right)
     kp  = (g->soft_cnt > 0) ? (int16_t)(KP_TURN / 2) : (int16_t)KP_TURN;
     lim = (g->soft_cnt > 0) ? (int16_t)SOFT_MAX_SPEED : (int16_t)MOTOR_TIM_PWM_MAX;
 
-    *left  = (int16_t)(BASE_LEFT  + kp * e);
-    *right = (int16_t)(BASE_RIGHT - kp * e);
+    *left  = (int16_t)(base_l + kp * e);
+    *right = (int16_t)(base_r - kp * e);
 
     if (*left  > lim) *left  = lim;
     if (*right > lim) *right = lim;
@@ -382,6 +496,16 @@ static void decide(ctx_t *g, uint8_t idx, int16_t *left, int16_t *right)
 
     state_update(g, s);
 
+#if CURVE_ADAPT_ENABLE
+    if (g->state != ST_TRACK)
+    {
+        /* 盲区 / 搜索 / 横线期间强制慢速档，找回线后从慢速斜坡回升 */
+        g->base_l = SLOW_LEFT;
+        g->base_r = SLOW_RIGHT;
+        if (g->score < ADAPT_SCORE_FLOOR) g->score = ADAPT_SCORE_FLOOR;
+    }
+#endif
+
     switch (g->state)
     {
     case ST_TRACK:
@@ -529,6 +653,13 @@ int main(void)
     g.spin_cnt  = 0;
     g.rest_cnt  = 0;
     g.probe_cnt = 0;
+#if CURVE_ADAPT_ENABLE
+    g.score      = 0;
+    g.flip_score = 0;
+    g.last_sign  = 0;
+    g.base_l     = BASE_LEFT;
+    g.base_r     = BASE_RIGHT;
+#endif
 
     MotorTimPwm_Init();         /* TIM3 四路 PWM，初始 0（停） */
     Track_Init();               /* PB6/PE5/PE6 浮空输入 */

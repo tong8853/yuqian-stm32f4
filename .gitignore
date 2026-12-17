@@ -1,0 +1,35 @@
+# ===== Keil 编译产物与本地临时文件 =====
+Objects/
+Listings/
+DebugConfig/
+out/
+backup/
+*.uvguix.*
+*.build_log.htm
+*.dep
+*.crf
+*.o
+*.d
+*.axf
+*.hex
+*.bin
+*.lst
+*.map
+build.log
+
+# ===== 压缩包备份 =====
+*.zip
+
+# ===== 体积过大的本地资料（仅保留在本地，不进远程） =====
+# 3.软件工具：Keil MDK5 安装包、驱动、串口下载工具等（约 900MB）
+# 1.datasheet：芯片手册 PDF（约 160MB）
+STM32F4环境/STM32F4环境/3.软件工具/
+STM32F4环境/STM32F4环境/1.datasheet/
+
+# ===== 工具本地数据 =====
+.workbuddy/
+
+# ===== 系统文件 =====
+Thumbs.db
+Desktop.ini
+.DS_Store

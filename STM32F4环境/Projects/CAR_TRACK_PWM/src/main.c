@@ -1,0 +1,547 @@
+/**
+  ******************************************************************************
+  * @file    CAR_TRACK_PWM/src/main.c
+  * @brief   循迹小车 · 重构版（2026-12-17）
+  *
+  * 架构：传感器查表解码 → 显式状态机决策 → 执行器（连续 PWM / 脉冲步进）
+  *
+  *   [传感器层] 每周期 3 次多数表决 → idx = (L<<2)|(C<<1)|R → SENSE_TAB[idx]
+  *              → { 偏差 e(-2..+2), 类别 }，8 种组合全覆盖，不再有 if 链漏判
+  *   [决策层]   6 个显式状态，每周期只做一件事：
+  *                ST_TRACK  有线：比例差速；|e|=2 持续 80ms → 两轮反向原地转（半径≈0）
+  *                ST_GAP    短时 000：按 last_e 外推 + 朝 last_dir 定向扫描
+  *                ST_SEARCH 长时 000：前进摆头 → 原地转摆头 → 超时重启（不永久死停）
+  *                ST_CROSS  111：慢速 + 微摆头，区分「直角弯前横线」与「终点厚带」
+  *                ST_EDGE   101：两侧压线，按 last_dir 温和靠线
+  *                ST_STOP   终点停机
+  *   [执行层]   CTRL_MODE 0 = 连续 PWM；1 = 脉冲步进（一突一突）。决策层完全共用
+  *
+  * 相比旧版的关键变化：
+  *   1. 记忆变量由 4 套（last_side / last_sensor / trend / trend_age）合并为
+  *      last_e（最后有效偏差，5 档刻度本身就等价于半格位置）+ last_dir（最近非零方向）
+  *   2. 000 由「四层 if 链」改为 GAP → SEARCH 两个状态，升级条件 = 周期数
+  *   3. 急弯 |e|=2 持续 80ms → 两轮反向原地转（双轮前驱，转弯半径≈0）
+  *   4. 111 不再直接停车：慢速 + 微摆头探测；穿过横线后若摆头搜索 2.5s 仍找不到线
+  *      → 判终点厚带停车（直角弯前的横线后面有线，一定能搜到）
+  *   5. 传感器 3 次多数表决抗抖动；所有时间参数经 MS2CYC() 统一两种模式
+  *
+  * ★ 接线见同目录 CAR_TRACK_PWM_引脚连接.md ★
+  *   电机  P8-8~11 = PC6~PC9（TIM3 CH1~4，1kHz，低有效，CCR = 拉低占比 0~1000）
+  *         PC6=B-2A 左前进  PC7=B-1A 左后退  PC8=A-1B 右前进  PC9=A-1A 右后退
+  *   循迹  P8-13/14/15 = PB6/PE5/PE6（1=黑线/模块灯灭，0=白底/模块灯亮）
+  *   YL-86 低电平有效；两轮同向 = 前进/后退，两轮反向 = 原地转
+  ******************************************************************************
+  */
+
+#include "main.h"
+#include "motor_pwm_tim.h"
+#include "track.h"
+#include "delay.h"
+
+/* ============================ 开关 ============================ */
+/* CAR_TEST_MODE : 0 正式循迹 / 1 前进后退自检 / 2 占空比阶梯（1、2 都要架空） */
+#define CAR_TEST_MODE       0
+/* CTRL_MODE     : 0 连续 PWM（默认）/ 1 脉冲步进（一突一突） */
+#define CTRL_MODE           0
+
+/* ============================ 参数 ============================ */
+/* 一个决策周期时长：连续模式 = FRAME_MS；脉冲模式 = 驱动 + 停顿 */
+#define FRAME_MS            10
+#define PULSE_DRIVE_MS      80      /* 脉冲模式：每步驱动时长 */
+#define PULSE_GAP_MS        30      /* 脉冲模式：每步后的停顿 */
+
+#if CTRL_MODE == 1
+#define CYC_MS              (PULSE_DRIVE_MS + PULSE_GAP_MS)
+#else
+#define CYC_MS              FRAME_MS
+#endif
+/* 毫秒 → 周期数（至少 1，避免 0 造成除零） */
+#define MS2CYC(ms)          (((ms) / CYC_MS) > 0 ? ((ms) / CYC_MS) : 1)
+
+/* ---------- 基础运动 ---------- */
+#define BASE_LEFT           900     /* 左轮直行基准（实测左 90% / 右 100% 才跑直线） */
+#define BASE_RIGHT          1000
+#define KP_TURN             400     /* 偏差每 1 档，左右各让 400（合 800 差速） */
+#define SLOW_LEFT           450     /* 慢行基准（盲区/横线/软着陆），保持 90:100 配平 */
+#define SLOW_RIGHT          500
+#define SLOW_KP             200     /* 慢行时差速减半 */
+
+/* ---------- 急弯：两轮反向原地转（转弯半径≈0） ---------- */
+#define SHARP_HOLD_MS       80      /* |e|=2 连续 80ms 仍未回正 → 判急弯 */
+#define SPIN_SPEED          750     /* 原地转轮速（千分比） */
+
+/* ---------- 缝隙盲区（短时 000：黑线窄于探头间距，线卡在 L-C / C-R 之间） ---------- */
+#define GAP_HOLD_MS         400     /* 400ms 内当缝隙盲区：外推 + 定向扫描，不猛转 */
+#define GAP_WIGGLE_AMP      320     /* 扫描摆幅：让探头横向扫过黑线 */
+#define GAP_WIGGLE_MS       50      /* 扫描换向周期 */
+#define GAP_BIAS            200     /* 朝线所在侧的整体偏置 */
+
+/* ---------- 丢线搜索（长时 000） ---------- */
+#define SEARCH_FWD_MS       2000    /* 阶段 A：前进摆头（之字形向前拱） */
+#define SEARCH_FWD_AMP      300
+#define SEARCH_FWD_HALF_MS  150     /* 每 150ms 换一次摆头方向 */
+#define SEARCH_SPIN_MS      600     /* 阶段 B：原地转单向 600ms 后反向摆头 */
+#define SEARCH_SPIN_SPEED   700
+#define SEARCH_MAX_MS       6000    /* 单轮搜索上限 6s，超时短停后反向重启 */
+#define SEARCH_REST_MS      300     /* 重启前短停 300ms */
+
+/* ---------- 横线 / 终点判别（111 三路全黑） ---------- */
+#define CROSS_SLOW_LEFT     380     /* 慢速通过横线 */
+#define CROSS_SLOW_RIGHT    420
+#define CROSS_WIGGLE_AMP    150     /* 微小摆头：让探头横向扫，探测横线边界 */
+#define CROSS_WIGGLE_MS     40
+#define CROSS_STOP_MS       500     /* ① 111 持续 500ms 仍全黑（带子极厚）→ 直接判终点 */
+#define CROSS_PROBE_MS      2500    /* ② 穿过横线后摆头搜索 2.5s 仍无线 → 判终点厚带 */
+#define STOP_RECOVER        0       /* 1 = 停机后重新压到线则恢复循迹（调试用） */
+
+/* ---------- 捕获软着陆（刚找回线，别立刻猛打方向又冲出去） ---------- */
+#define SOFT_HOLD_MS        150
+#define SOFT_MAX_SPEED      800
+
+/* ---------- 传感器 ---------- */
+#define SENSOR_VOTES        3       /* 每周期采样次数（奇数），多数表决抗抖动 */
+
+/* ---------- 自检模式 ---------- */
+#define TEST_SPEED          800
+#define TEST_RUN_MS         2000
+#define TEST_PAUSE_MS       1000
+/* ============================================================== */
+
+/* 偏差 / 类别 */
+#define E_NONE              99      /* 该读数无法给出偏差 */
+#define S_LINE              0       /* 有线且可算偏差 */
+#define S_NONE              1       /* 000 三路全白：缝隙盲区或真丢线 */
+#define S_CROSS             2       /* 111 三路全黑：直角弯前横线 / 终点厚带 */
+#define S_EDGE              3       /* 101 两侧压线：岔口或横线边缘 */
+
+typedef struct {
+    int8_t  e;      /* 偏差：线偏右为正，-2..+2；E_NONE = 无 */
+    uint8_t kind;   /* S_LINE / S_NONE / S_CROSS / S_EDGE */
+} sense_t;
+
+/* 查表：idx = (L<<2)|(C<<1)|R，即 Track_Read() 的返回值 */
+static const sense_t SENSE_TAB[8] = {
+    /* 000 全白  */ {  E_NONE, S_NONE  },
+    /* 001 线在右 */ {  2,      S_LINE  },
+    /* 010 正中   */ {  0,      S_LINE  },
+    /* 011 中右   */ {  1,      S_LINE  },
+    /* 100 线在左 */ { -2,      S_LINE  },
+    /* 101 两侧   */ {  E_NONE, S_EDGE  },
+    /* 110 中左   */ { -1,      S_LINE  },
+    /* 111 全黑   */ {  E_NONE, S_CROSS }
+};
+
+/* 状态 */
+#define ST_TRACK            0
+#define ST_GAP              1
+#define ST_SEARCH           2
+#define ST_CROSS            3
+#define ST_EDGE             4
+#define ST_STOP             5
+
+typedef struct {
+    uint8_t  state;        /* 当前状态 */
+    uint16_t cnt;          /* 当前状态已持续周期数 */
+    int8_t   last_e;       /* 最后一次有效偏差 -2..+2（5 档刻度等价于半格位置） */
+    int8_t   last_dir;     /* 最近一次非零偏差方向：-1 左 / +1 右（上电默认右） */
+    uint8_t  sharp_cnt;    /* |e|=2 已连续周期数 */
+    uint8_t  soft_cnt;     /* 软着陆剩余周期数 */
+    int8_t   spin_dir;     /* 搜索旋转方向，0 = 尚未确定 */
+    uint16_t spin_cnt;     /* 单向已转周期数 */
+    uint8_t  rest_cnt;     /* 搜索超时后的短停周期数 */
+    uint16_t probe_cnt;    /* 穿过横线后的终点探测剩余周期数（>0 表示正在探测） */
+} ctx_t;
+
+#if CAR_TEST_MODE == 0
+
+/* ============================ 传感器层 ============================ */
+
+/**
+  * @brief  读三路红外，每路 SENSOR_VOTES 次多数表决
+  * @retval idx = (L<<2)|(C<<1)|R，直接查 SENSE_TAB
+  */
+static uint8_t sense_read(void)
+{
+    uint8_t i, l = 0, c = 0, r = 0, half;
+
+    for (i = 0; i < SENSOR_VOTES; i++)
+    {
+        l = (uint8_t)(l + Track_L());
+        c = (uint8_t)(c + Track_C());
+        r = (uint8_t)(r + Track_R());
+    }
+    half = (uint8_t)(SENSOR_VOTES / 2);            /* 过半才算 1 */
+
+    return (uint8_t)(((l > half) ? 0x04 : 0x00) |
+                     ((c > half) ? 0x02 : 0x00) |
+                     ((r > half) ? 0x01 : 0x00));
+}
+
+/* ============================ 决策层 ============================ */
+
+static int16_t clamp_speed(int16_t v)
+{
+    if (v < -MOTOR_TIM_PWM_MAX) return (int16_t)(-MOTOR_TIM_PWM_MAX);
+    if (v >  MOTOR_TIM_PWM_MAX) return  MOTOR_TIM_PWM_MAX;
+    return v;
+}
+
+/**
+  * @brief  ST_TRACK：比例差速；急弯（|e|=2 持续 SHARP_HOLD_MS）→ 两轮反向原地转
+  */
+static void move_track(ctx_t *g, int8_t e, int16_t *left, int16_t *right)
+{
+    int16_t kp, lim;
+
+    if (e == 2 || e == -2)
+    {
+        if (g->sharp_cnt < 255) g->sharp_cnt++;
+    }
+    else
+    {
+        g->sharp_cnt = 0;
+    }
+
+    if (g->sharp_cnt >= MS2CYC(SHARP_HOLD_MS))
+    {
+        /* 急弯：两轮反向 → 转弯半径≈0，探头原地扫向线所在侧 */
+        if (e > 0) { *left =  SPIN_SPEED; *right = -SPIN_SPEED; }   /* 线在右 → 右转 */
+        else       { *left = -SPIN_SPEED; *right =  SPIN_SPEED; }   /* 线在左 → 左转 */
+        return;
+    }
+
+    /* 缓弯 / 直行：比例差速，只减速不反转；软着陆期 KP 减半 + 限速 */
+    kp  = (g->soft_cnt > 0) ? (int16_t)(KP_TURN / 2) : (int16_t)KP_TURN;
+    lim = (g->soft_cnt > 0) ? (int16_t)SOFT_MAX_SPEED : (int16_t)MOTOR_TIM_PWM_MAX;
+
+    *left  = (int16_t)(BASE_LEFT  + kp * e);
+    *right = (int16_t)(BASE_RIGHT - kp * e);
+
+    if (*left  > lim) *left  = lim;
+    if (*right > lim) *right = lim;
+    if (*left  < 0)   *left  = 0;
+    if (*right < 0)   *right = 0;
+}
+
+/**
+  * @brief  ST_GAP：短时 000（缝隙盲区）。按 last_e 外推 + 朝 last_dir 定向扫描
+  *         扫描让探头横向扫过黑线，任一探头压到线立即回到 ST_TRACK
+  */
+static void move_gap(ctx_t *g, int16_t *left, int16_t *right)
+{
+    uint8_t phase = (uint8_t)(((g->cnt - 1) / MS2CYC(GAP_WIGGLE_MS)) & 1);
+    int16_t hold  = (int16_t)g->last_e * (int16_t)SLOW_KP;      /* 延续上次的纠正趋势 */
+    int16_t bias  = (int16_t)GAP_BIAS * g->last_dir;           /* 朝线所在侧偏置 */
+    int16_t wig   = (phase == 0) ? (int16_t)GAP_WIGGLE_AMP * g->last_dir
+                                 : (int16_t)(-GAP_WIGGLE_AMP * g->last_dir);
+
+    *left  = clamp_speed((int16_t)(SLOW_LEFT  + hold + bias + wig));
+    *right = clamp_speed((int16_t)(SLOW_RIGHT - hold - bias - wig));
+}
+
+/**
+  * @brief  ST_SEARCH：长时 000。阶段 A 前进摆头（之字拱），阶段 B 原地转摆头
+  */
+static void move_search(ctx_t *g, int16_t *left, int16_t *right)
+{
+    int8_t  dir = (g->last_dir != 0) ? g->last_dir : 1;
+    uint8_t phase;
+    int16_t wig;
+
+    if (g->cnt <= MS2CYC(SEARCH_FWD_MS))
+    {
+        /* 阶段 A：两轮保持前进 + 车头周期左右摆，覆盖比原地转宽得多的前方区域 */
+        phase = (uint8_t)(((g->cnt - 1) / MS2CYC(SEARCH_FWD_HALF_MS)) & 1);
+        wig   = (phase == 0) ? (int16_t)SEARCH_FWD_AMP * dir
+                             : (int16_t)(-SEARCH_FWD_AMP * dir);
+        *left  = clamp_speed((int16_t)(SLOW_LEFT  + 70 + wig));    /* 约 520 */
+        *right = clamp_speed((int16_t)(SLOW_RIGHT + 80 - wig));    /* 约 580 */
+        return;
+    }
+
+    /* 阶段 B：原地转，单向 SEARCH_SPIN_MS 找不到就反向摆头 */
+    if (g->spin_dir == 0) g->spin_dir = dir;
+
+    if (g->spin_dir > 0) { *left =  SEARCH_SPIN_SPEED; *right = -SEARCH_SPIN_SPEED; }
+    else                 { *left = -SEARCH_SPIN_SPEED; *right =  SEARCH_SPIN_SPEED; }
+
+    if (++g->spin_cnt >= MS2CYC(SEARCH_SPIN_MS))
+    {
+        g->spin_dir = (int8_t)(-g->spin_dir);
+        g->spin_cnt = 0;
+    }
+}
+
+/**
+  * @brief  ST_CROSS：111 三路全黑。慢速前进 + 微小摆头
+  *         · 直角弯前的横线：摆头会让某一侧探头先读到白（横线有边界），
+  *           随后进入 000 → 原地转找线，一定能找到 → 继续循迹
+  *         · 终点厚带：摆头扫不出边界，或穿过后 2.5s 仍找不到线 → ST_STOP
+  */
+static void move_cross(ctx_t *g, int16_t *left, int16_t *right)
+{
+    uint8_t phase = (uint8_t)(((g->cnt - 1) / MS2CYC(CROSS_WIGGLE_MS)) & 1);
+    int16_t wig   = (phase == 0) ? (int16_t)CROSS_WIGGLE_AMP : (int16_t)(-CROSS_WIGGLE_AMP);
+
+    *left  = clamp_speed((int16_t)(CROSS_SLOW_LEFT  + wig));
+    *right = clamp_speed((int16_t)(CROSS_SLOW_RIGHT - wig));
+}
+
+/**
+  * @brief  ST_EDGE：101 两侧压线（岔口 / 横线边缘），按 last_dir 温和靠过去
+  */
+static void move_edge(ctx_t *g, int16_t *left, int16_t *right)
+{
+    int16_t bias = (int16_t)GAP_BIAS * g->last_dir;
+
+    *left  = clamp_speed((int16_t)(SLOW_LEFT  + bias));
+    *right = clamp_speed((int16_t)(SLOW_RIGHT - bias));
+}
+
+/**
+  * @brief  状态转移：按读数类别决定下一状态
+  */
+static void state_update(ctx_t *g, const sense_t *s)
+{
+    uint8_t from = g->state;
+
+#if !STOP_RECOVER
+    if (from == ST_STOP)                 /* 终点停机后不再自动恢复 */
+    {
+        g->cnt++;
+        return;
+    }
+#endif
+
+    switch (s->kind)
+    {
+    case S_LINE:
+        g->state = ST_TRACK;
+        break;
+
+    case S_NONE:
+        if (from == ST_CROSS)
+        {
+            /* 刚穿过横线却无线：线在侧面（直角弯）→ 直接原地转找线，跳过前进摆头，
+             * 同时启动终点探测计时：迟迟找不到线说明刚穿过的是终点厚带 */
+            g->state     = ST_SEARCH;
+            g->cnt       = (uint16_t)(MS2CYC(SEARCH_FWD_MS) + 1);
+            g->spin_dir  = 0;
+            g->spin_cnt  = 0;
+            g->probe_cnt = (uint16_t)MS2CYC(CROSS_PROBE_MS);
+        }
+        else if (from != ST_GAP && from != ST_SEARCH)
+        {
+            g->state = ST_GAP;
+            g->cnt   = 0;
+        }
+        break;
+
+    case S_CROSS:
+        if (from != ST_CROSS)
+        {
+            g->state = ST_CROSS;
+            g->cnt   = 0;
+        }
+        break;
+
+    default:                /* S_EDGE */
+        g->state = ST_EDGE;
+        break;
+    }
+
+    /* 进入新状态时的收尾 */
+    if (g->state != from)
+    {
+        if (g->state == ST_TRACK)
+        {
+            /* 从 000 / 111 / 101 找回线 → 软着陆，避免 KP 一压线就猛打又冲出去 */
+            if (from == ST_GAP || from == ST_SEARCH || from == ST_CROSS)
+                g->soft_cnt = (uint8_t)MS2CYC(SOFT_HOLD_MS);
+            g->sharp_cnt = 0;
+            g->probe_cnt = 0;              /* 找到线了，取消终点探测 */
+        }
+        else if (g->state == ST_SEARCH)
+        {
+            g->spin_dir = 0;
+            g->spin_cnt = 0;
+            g->rest_cnt = 0;
+        }
+        if (g->state != ST_TRACK && g->state != ST_SEARCH) g->cnt = 0;
+    }
+
+    g->cnt++;
+}
+
+/**
+  * @brief  决策：读数 → 状态 → 左右轮目标速度
+  */
+static void decide(ctx_t *g, uint8_t idx, int16_t *left, int16_t *right)
+{
+    const sense_t *s = &SENSE_TAB[idx];
+
+    state_update(g, s);
+
+    switch (g->state)
+    {
+    case ST_TRACK:
+        g->last_e = s->e;
+        if (s->e != 0) g->last_dir = (s->e > 0) ? 1 : -1;   /* 记住线最近在哪侧 */
+        move_track(g, s->e, left, right);
+        break;
+
+    case ST_GAP:
+        move_gap(g, left, right);
+        if (g->cnt > MS2CYC(GAP_HOLD_MS))                   /* 超出盲区窗口 → 真丢线 */
+        {
+            g->state    = ST_SEARCH;
+            g->cnt      = 0;
+            g->spin_dir = 0;
+            g->spin_cnt = 0;
+            g->rest_cnt = 0;
+        }
+        break;
+
+    case ST_SEARCH:
+        if (g->probe_cnt > 0)
+        {
+            /* 终点探测：穿过横线后摆头找线，限时 CROSS_PROBE_MS */
+            if (--g->probe_cnt == 0)
+            {
+                g->state = ST_STOP;                          /* 找不到线 → 终点厚带 */
+                *left  = 0;
+                *right = 0;
+                break;
+            }
+        }
+
+        if (g->cnt > MS2CYC(SEARCH_MAX_MS))
+        {
+            /* 单轮搜索超时：短停后反向重启，绝不永久死停 */
+            *left  = 0;
+            *right = 0;
+            if (++g->rest_cnt >= MS2CYC(SEARCH_REST_MS))
+            {
+                g->rest_cnt = 0;
+                g->cnt      = (uint16_t)(MS2CYC(SEARCH_FWD_MS) + 1);
+                g->spin_dir = (g->spin_dir != 0) ? (int8_t)(-g->spin_dir) : 1;
+                g->spin_cnt = 0;
+            }
+        }
+        else
+        {
+            move_search(g, left, right);
+        }
+        break;
+
+    case ST_CROSS:
+        move_cross(g, left, right);
+        if (g->cnt > MS2CYC(CROSS_STOP_MS))                  /* 带子极厚 → 直接判终点 */
+        {
+            g->state = ST_STOP;
+        }
+        break;
+
+    case ST_EDGE:
+        move_edge(g, left, right);
+        break;
+
+    default:                /* ST_STOP */
+        *left  = 0;
+        *right = 0;
+        break;
+    }
+
+    if (g->soft_cnt > 0) g->soft_cnt--;
+}
+
+/* ============================ 执行层 ============================ */
+
+/**
+  * @brief  把决策结果下发给电机
+  *         CTRL_MODE 0：直接写 CCR，由 TIM3 硬件持续输出
+  *         CTRL_MODE 1：驱动一小段 → 停顿 → 下一周期再决策（一突一突）
+  */
+static void actuate(int16_t left, int16_t right)
+{
+    MotorTimPwm_SetLeft(left);
+    MotorTimPwm_SetRight(right);
+#if CTRL_MODE == 1
+    Mdelay_Lib(PULSE_DRIVE_MS);
+    MotorTimPwm_Stop();
+    Mdelay_Lib(PULSE_GAP_MS);
+#endif
+}
+
+#endif /* CAR_TEST_MODE == 0 */
+
+int main(void)
+{
+#if CAR_TEST_MODE == 1
+    /* ==================== 电机自检：前进 / 后退（车要架空） ==================== */
+    MotorTimPwm_Init();
+
+    while (1)
+    {
+        MotorTimPwm_SetLeft (TEST_SPEED);  MotorTimPwm_SetRight( TEST_SPEED);  /* 前进 */
+        Mdelay_Lib(TEST_RUN_MS);
+
+        MotorTimPwm_Stop();                                                     /* 停 */
+        Mdelay_Lib(TEST_PAUSE_MS);
+
+        MotorTimPwm_SetLeft (-TEST_SPEED); MotorTimPwm_SetRight(-TEST_SPEED);  /* 后退 */
+        Mdelay_Lib(TEST_RUN_MS);
+
+        MotorTimPwm_Stop();
+        Mdelay_Lib(TEST_PAUSE_MS);
+    }
+#elif CAR_TEST_MODE == 2
+    /* ============ 占空比阶梯诊断：100% → 50% → 20%（都前进，车要架空） ============ */
+    MotorTimPwm_Init();
+
+    while (1)
+    {
+        MotorTimPwm_SetLeft(1000); MotorTimPwm_SetRight(1000);
+        Mdelay_Lib(2000);
+        MotorTimPwm_Stop();     Mdelay_Lib(1000);
+
+        MotorTimPwm_SetLeft(500);  MotorTimPwm_SetRight(500);
+        Mdelay_Lib(2000);
+        MotorTimPwm_Stop();     Mdelay_Lib(1000);
+
+        MotorTimPwm_SetLeft(200);  MotorTimPwm_SetRight(200);
+        Mdelay_Lib(2000);
+        MotorTimPwm_Stop();     Mdelay_Lib(1000);
+    }
+#else
+    /* ==================== 正式循迹 ==================== */
+    static ctx_t g;
+    uint8_t  idx;
+    int16_t  left = 0, right = 0;
+
+    g.state     = ST_TRACK;
+    g.cnt       = 0;
+    g.last_e    = 0;
+    g.last_dir  = 1;            /* 上电全白时默认先往右找 */
+    g.sharp_cnt = 0;
+    g.soft_cnt  = 0;
+    g.spin_dir  = 0;
+    g.spin_cnt  = 0;
+    g.rest_cnt  = 0;
+    g.probe_cnt = 0;
+
+    MotorTimPwm_Init();         /* TIM3 四路 PWM，初始 0（停） */
+    Track_Init();               /* PB6/PE5/PE6 浮空输入 */
+
+    while (1)
+    {
+        idx = sense_read();                     /* 1. 采线（多数表决） */
+        decide(&g, idx, &left, &right);         /* 2. 状态机决策 */
+        actuate(left, right);                   /* 3. 下发电机 */
+
+#if CTRL_MODE == 0
+        Mdelay_Lib(FRAME_MS);                   /* PWM 由硬件持续输出，这里只等下一周期 */
+#endif
+    }
+#endif
+}

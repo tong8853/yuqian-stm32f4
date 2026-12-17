@@ -48,7 +48,7 @@
 
 /* ============================ 开关 ============================ */
 /* CAR_TEST_MODE : 0 正式循迹 / 1 前进后退自检 / 2 占空比阶梯 / 3 原地转一圈标定
- *                 （1、2、3 都要架空） */
+ *                 / 4 内轮反转自检（1、2、4 要架空；3 架空或放地上都行） */
 #define CAR_TEST_MODE       0
 /* CTRL_MODE     : 0 连续 PWM（默认）/ 1 脉冲步进（一突一突） */
 #define CTRL_MODE           0
@@ -194,6 +194,21 @@
 #define TEST_SPIN_MS        10000   /* 持续转 10s */
 #define TEST_SPIN_READY_MS  2000    /* 上电后等 2s 再转：留时间摆正车、放开手 */
 #define TEST_SPIN_TICK_MS   250     /* LED 流水节拍，仅用于确认程序在跑 */
+
+/* ---------- 内轮反转自检（CAR_TEST_MODE == 4）----------
+  * 排查「循迹时内轮不反转」：先确认两轮能否反向，再看低占空比能不能起转。
+  * 电机在低占空比下有起转死区（之前 2kHz 时出现过「只嗡不转」），而蛇形档的
+  * 内轮反转量只有 SERP_INNER_REV_MAX 250（25%），很可能就卡在死区里转不起来。
+  * 步骤（每步之间停 1s，LED 亮第 n 颗表示第 n 步）：
+  *   1 左 +800 / 右 -800   → 原地右转，两轮都应转
+  *   2 左 -800 / 右 +800   → 原地左转，两轮都应转
+  *   3 右 -250（25%）      → 只右轮后退，验证蛇形档的反转量能否起转
+  *   4 右 -400（40%）      → 再高一档，找起转门限 */
+#define TEST_REV_SPEED      800
+#define TEST_REV_LOW1       250     /* 25%：蛇形档当前反转上限 */
+#define TEST_REV_LOW2       400     /* 40% */
+#define TEST_REV_STEP_MS    2000    /* 每步转 2s */
+#define TEST_REV_PAUSE_MS   1000    /* 步间停 1s */
 /* ============================================================== */
 
 #if CAR_TEST_MODE == 0
@@ -824,7 +839,62 @@ int main(void)
         MotorTimPwm_Stop();
         Mdelay_Lib(100);
     }
+#elif CAR_TEST_MODE == 4
+    /* ====== 内轮反转自检（架空）======
+     * 排查「循迹时内轮不反转」。每步之间停 1s，LED 亮第 n 颗 = 第 n 步。
+     *   1 左 +800 / 右 -800  → 原地右转，两轮都该转
+     *   2 左 -800 / 右 +800  → 原地左转，两轮都该转
+     *   3 右 -250（25%）     → 只右轮后退，验证蛇形档反转量能否起转
+     *   4 右 -400（40%）     → 再高一档，找起转门限
+     * 重点看第 3 步：右轮若只是「嗡嗡响不转」，说明 25% 落在电机起转死区里。 */
+    MotorTimPwm_Init();
+    LED_Init();
+    BEEP_Init();
+    LED_AllOff();
+    Mdelay_Lib(2000);                              /* 准备：架空、摆正 */
+
+    /* 步骤 1：原地右转 */
+    BEEP_On(); Mdelay_Lib(150); BEEP_Off();
+    LED_AllOff(); LED_On(LED_D1);
+    MotorTimPwm_SetLeft ( TEST_REV_SPEED);
+    MotorTimPwm_SetRight(-TEST_REV_SPEED);
+    Mdelay_Lib(TEST_REV_STEP_MS);
+    MotorTimPwm_Stop();     Mdelay_Lib(TEST_REV_PAUSE_MS);
+
+    /* 步骤 2：原地左转 */
+    BEEP_On(); Mdelay_Lib(150); BEEP_Off();
+    LED_AllOff(); LED_On(LED_D2);
+    MotorTimPwm_SetLeft (-TEST_REV_SPEED);
+    MotorTimPwm_SetRight( TEST_REV_SPEED);
+    Mdelay_Lib(TEST_REV_STEP_MS);
+    MotorTimPwm_Stop();     Mdelay_Lib(TEST_REV_PAUSE_MS);
+
+    /* 步骤 3：只右轮后退 25%（蛇形档当前反转上限） */
+    BEEP_On(); Mdelay_Lib(150); BEEP_Off();
+    LED_AllOff(); LED_On(LED_D3);
+    MotorTimPwm_SetLeft (0);
+    MotorTimPwm_SetRight(-TEST_REV_LOW1);
+    Mdelay_Lib(TEST_REV_STEP_MS);
+    MotorTimPwm_Stop();     Mdelay_Lib(TEST_REV_PAUSE_MS);
+
+    /* 步骤 4：只右轮后退 40% */
+    BEEP_On(); Mdelay_Lib(150); BEEP_Off();
+    LED_AllOff(); LED_On(LED_D4);
+    MotorTimPwm_SetLeft (0);
+    MotorTimPwm_SetRight(-TEST_REV_LOW2);
+    Mdelay_Lib(TEST_REV_STEP_MS);
+    MotorTimPwm_Stop();
+
+    BEEP_On(); Mdelay_Lib(1000); BEEP_Off();       /* 长鸣 = 结束 */
+    LED_AllOn();
+
+    while (1)
+    {
+        MotorTimPwm_Stop();
+        Mdelay_Lib(100);
+    }
 #else
+    /* ==================== 正式循迹 ==================== */
     static ctx_t g;
     uint8_t  idx;
     int16_t  left = 0, right = 0;

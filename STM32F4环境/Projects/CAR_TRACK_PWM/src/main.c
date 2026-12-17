@@ -45,6 +45,7 @@
 #include "delay.h"
 #include "led.h"
 #include "beep.h"
+#include "timer_ctrl.h"      /* ★ 20:22 TIM7 帧节拍中断 */
 
 /* ============================ 开关 ============================ */
 /* CAR_TEST_MODE : 0 正式循迹 / 1 前进后退自检 / 2 占空比阶梯 / 3 原地转一圈标定
@@ -55,16 +56,17 @@
 #define CTRL_MODE           0
 
 /* ============================ 参数 ============================ */
-/* 一个决策周期时长：连续模式 = FRAME_MS；脉冲模式 = 驱动 + 停顿 */
-#define FRAME_MS            10
-#define PULSE_DRIVE_MS      80      /* 脉冲模式：每步驱动时长 */
-#define PULSE_GAP_MS        30      /* 脉冲模式：每步后的停顿 */
-
+/* ★ 20:22 改用 TIM7 定时器中断驱动（原来主循环 Mdelay_Lib 轮询）：
+ *   整个 sense → decide → actuate 搬进 1kHz 中断，响应从 10ms 降到 1ms，
+ *   且节拍由硬件保证，不再被主循环里的其它代码拖乱。
+ *   所有时间参数都经 MS2CYC() 换算成周期数，所以改 FRAME_MS 不影响任何时间语义，
+ *   只有「切片周期」需要单独注意（见 REV_SLICE_MS）。 */
+#define FRAME_MS            5       /* 中断周期 5ms = 200Hz */
+/* CTRL_MODE 1（脉冲步进）依赖 Mdelay_Lib 阻塞等待，在中断里不可用 → 已停用 */
 #if CTRL_MODE == 1
-#define CYC_MS              (PULSE_DRIVE_MS + PULSE_GAP_MS)
-#else
-#define CYC_MS              FRAME_MS
+#error "CTRL_MODE 1（脉冲步进）在定时器中断驱动下不可用：请保持 CTRL_MODE 0"
 #endif
+#define CYC_MS              FRAME_MS
 /* 毫秒 → 周期数（至少 1，避免 0 造成除零） */
 #define MS2CYC(ms)          (((ms) / CYC_MS) > 0 ? ((ms) / CYC_MS) : 1)
 
@@ -112,16 +114,17 @@
   *   搜索摆头 520/580 全部低于门限 → 原本车在缝隙/横线/蛇形里其实是**停着等**，不是慢走；
   *   内轮反转量 250/400（蛇形档 100~250）同理 → 内轮被拖住，急弯转不过去。
   * 做法：低于门限的占空比一律改用**固定幅值 + 时间切片**输出 ——
-  *   每个切片周期（REV_SLICE_CYC 个决策周期）里只有 on 拍输出 ±DUTY_MIN，其余拍输出 0。
+  *   每个切片周期（REV_SLICE_MS）里只有 on 拍输出 ±DUTY_MIN，其余拍输出 0。
   *   平均力矩 ≈ 目标值，且每次出力都真能起转。
   * ★ 实测切片成立：850 幅值 × 3/8 拍（平均 250）一顿一顿地转；× 5/8 拍（平均 500）连续转。
   *   → 平均量 ≥ 500 时已接近连续，< 500 才有明显顿挫。
-  * 两条**不**做补偿的路径（幅值 750/700 ≥ 门限，且 SEARCH_SPIN_MS 按 700 标定，
-  * 切片会破坏标定）：move_track 的原地转、move_search 阶段 A 的原地转扫圈。 */
+  * ★ 20:22 帧周期 10ms→5ms 后，切片周期必须按**毫秒**锚定，不能跟着帧数走：
+  *   80ms 是实测能起转的最短持续量，缩到 16ms 电机根本转不动。 */
 #define REV_DEADZONE_COMP   1
 #define REV_DUTY_MIN        800   /* 反转切片幅值：门限 700，留 100 余量（电池掉电也不至失效） */
-#define REV_SLICE_CYC       8     /* 切片周期 = 8 个决策周期（连续模式 = 80ms） */
-#define REV_MIN_AVG         250   /* 平均反转量低于此值不反转（内轮停转即可）：250 才有 3 拍，顿挫已重 */
+#define REV_SLICE_MS        80    /* 切片周期 80ms（实测起转所需，不能压缩） */
+#define REV_SLICE_CYC       MS2CYC(REV_SLICE_MS)   /* = 16 拍 @5ms */
+#define REV_MIN_AVG         250   /* 平均反转量低于此值不反转（内轮停转即可）：250 才有 5 拍，顿挫已重 */
 
 #define FWD_DEADZONE_COMP   1
 #define FWD_DUTY_MIN        800   /* 前进切片幅值：门限 700，同样留 100 余量 */
@@ -167,21 +170,30 @@
 #define SEARCH_SPIN_MS_ANGLE  3400   /* 折返角：一整圈（实测 3333ms，留余量）；也是升级后的上限 */
 #define SEARCH_SPIN_MS       SEARCH_SPIN_MS_ANGLE   /* 兼容旧引用 */
 #define SEARCH_SPIN_SPEED    700
-#define SEARCH_FWD_MS       2000    /* 阶段 B：前进摆头（之字形向前拱） */
-#define SEARCH_FWD_AMP      300
-#define SEARCH_FWD_HALF_MS  150     /* 每 150ms 换一次摆头方向 */
-#define SEARCH_MAX_MS       10000   /* 单轮搜索上限 10s（= 一整圈 3.4s + 前进摆头 2s + 换向余量） */
+/* 阶段 B：★ 20:15 弃用「前进摆头」，改为**短距直行**。
+ *   弃用原因：摆头 = 前进中左右扭，会一头扎进横线/厚带，和 ST_CROSS 的转向逻辑抢方向。
+ *   但阶段 A 纯原地转有个硬伤：车不位移，线在**前方远处**时永远扫不到（探头只在原地画圈）。
+ *   所以保留一段「不摆头的短距直行」补覆盖 —— 只走直线，不扭车头，不会和 111 转向冲突。 */
+#define SEARCH_ADV_MS       400     /* 阶段 B：短距直行时长（慢速，约 3~4cm） */
+#define SEARCH_ADV_LEFT     520     /* 直行速度（切片 5/8 拍，实测连续） */
+#define SEARCH_ADV_RIGHT    580
+#define SEARCH_MAX_MS       10000   /* 单轮搜索上限 10s（= 一整圈 3.4s + 直行 0.4s + 换向余量） */
 #define SEARCH_REST_MS      300     /* 重启前短停 300ms */
 
 /* ---------- 横线 / 终点判别（111 三路全黑） ----------
-  * ★ 20:05 改方案：111 时不再慢速直行 + 微摆头，改为「延续 last_dir 转弯方向」，
-  *   转到灯变化为止（详见 move_cross）。CROSS_SLOW_* / CROSS_WIGGLE_* 随之废弃。 */
+  * ★ 20:05：111 时不再慢速直行 + 微摆头，改为「延续 last_dir 转弯方向」，转到灯变化为止。
+  * ★ 20:15：终点检测统一 100ms，并改成「疑似 → 确认」两段式（见下）。
+  *   为什么不能 100ms 直接停：实测转向 ≈108~115°/s，111 期间车正在转，
+  *   要把探头排转出 1cm 宽的横线约需 106ms —— 和 100ms 几乎相等，直接停必然误判直角弯。
+  *   两段式：111 满 100ms → 标记疑似；继续转，若到 CROSS_CONFIRM_MS 仍全黑（转不出去）
+  *   → 确认是厚带 → ST_STOP。直角弯会在确认前转出横线，疑似标记自动作废。 */
 #define CROSS_TURN_OUTER     1000   /* 外轮满速推 */
 #define CROSS_TURN_REV       500    /* 内轮反向拉：500 → 切片 5/8 拍，实测连续 */
-#define CROSS_STOP_MS       40     /* ① 111 持续 500ms 仍全黑（带子极厚 / 方向猜错）→ 判终点 */
-/* ② 转出横线进入 000 后的找线时限。20:05：原值 30（用户手改）会让直角弯必然误判终点
- *   —— 车转出横线只给 30ms 找线。改为 1000，与直角弯档扫角 SEARCH_SPIN_MS_CROSS 对齐。 */
-#define CROSS_PROBE_MS      1000
+#define CROSS_STOP_MS       100     /* ① 疑似门限：111 持续 100ms 仍全黑 → 标记疑似终点 */
+#define CROSS_CONFIRM_MS    400     /* ② 确认门限：疑似后继续转，到 400ms 仍全黑 → 确认终点停机 */
+/* CROSS_PROBE_MS 已废弃（20:15）：退出 111 后的找线**不再限时**。
+ *   原语义「退出 111 后 N ms 找不到线 → 终点」与直角弯冲突：退出 111 时车只转了约 11°，
+ *   离侧面 90° 的线还差 60~70°（≈600ms），限时必误判。终点判定改为只看 111 能否转出去。 */
 #define STOP_RECOVER        0       /* 1 = 停机后重新压到线则恢复循迹（调试用） */
 
 /* ---------- 捕获软着陆（刚找回线，别立刻猛打方向又冲出去） ---------- */
@@ -316,10 +328,11 @@ typedef struct {
     uint8_t  soft_cnt;     /* 软着陆剩余周期数 */
     int8_t   spin_dir;     /* 搜索旋转方向，0 = 尚未确定 */
     uint16_t spin_cnt;     /* 单向已转周期数 */
-    uint8_t  rest_cnt;     /* 搜索超时后的短停周期数 */
-    uint16_t probe_cnt;    /* 穿过横线后的终点探测剩余周期数（>0 表示正在探测） */
+    uint16_t rest_cnt;     /* 搜索超时后的短停周期数（★ 20:22 由 uint8_t 改 uint16_t：
+                               1ms 帧下 MS2CYC(SEARCH_REST_MS 300)=300，uint8_t 装不下会溢出） */
     uint16_t stable_cnt;   /* 连续 010 周期数（判「稳定循迹」，用于线尾检测） */
     uint8_t  line_end;     /* 1 = 当前这轮 000 判定为线尾 / 折返角 */
+    uint8_t  cross_suspect;/* 1 = 111 已满 CROSS_STOP_MS，疑似终点（等 CROSS_CONFIRM_MS 确认） */
     uint8_t  search_phase; /* 搜索子阶段：0 = 原地转扫圈 / 1 = 前进摆头 */
     uint16_t phase_cnt;    /* 前进摆头已进行周期数 */
     uint16_t spin_limit;   /* 本轮阶段 A 原地转的周期上限（按丢线来源分档，见 SEARCH_SPIN_MS_*） */
@@ -571,16 +584,15 @@ static void move_gap(ctx_t *g, int16_t *left, int16_t *right)
 }
 
 /**
-  * @brief  ST_SEARCH：长时 000。★ 18:10 顺序反转，19:58 按来源分档扫角
+  * @brief  ST_SEARCH：长时 000。★ 18:10 顺序反转，19:58 分档扫角，20:15 弃用摆头
   *         阶段 A（search_phase 0）：原地转，扫角由 spin_limit 决定（45° / 108° / 一整圈）
-  *         阶段 B（search_phase 1）：前进摆头（之字拱）—— 覆盖原地转扫不到的前方区域。
-  *         A 转满后换向进 B，B 走完再回 A 并把扫角升到一整圈，直到 SEARCH_MAX_MS 超时重启。
+  *         阶段 B（search_phase 1）：★ 短距直行（不摆头）—— 覆盖原地转扫不到的前方远处。
+  *              弃用摆头的原因：前进中左右扭会扎进横线/厚带，和 ST_CROSS 的转向抢方向。
+  *         A 扫完 → 换向进 B；B 走完 → 回 A 并把扫角升到一整圈，直到 SEARCH_MAX_MS 超时重启。
   */
 static void move_search(ctx_t *g, int16_t *left, int16_t *right)
 {
     int8_t  dir = (g->last_dir != 0) ? g->last_dir : 1;
-    uint8_t phase;
-    int16_t wig;
 
     if (g->search_phase == 0)
     {
@@ -591,7 +603,7 @@ static void move_search(ctx_t *g, int16_t *left, int16_t *right)
         if (g->spin_dir > 0) { *left =  SEARCH_SPIN_SPEED; *right = -SEARCH_SPIN_SPEED; }
         else                 { *left = -SEARCH_SPIN_SPEED; *right =  SEARCH_SPIN_SPEED; }
 
-        if (++g->spin_cnt >= g->spin_limit)             /* 本档扫完 → 换向 + 进前进摆头 */
+        if (++g->spin_cnt >= g->spin_limit)             /* 本档扫完 → 换向 + 进短距直行 */
         {
             g->spin_dir     = (int8_t)(-g->spin_dir);
             g->spin_cnt     = 0;
@@ -601,14 +613,11 @@ static void move_search(ctx_t *g, int16_t *left, int16_t *right)
         return;
     }
 
-    /* 阶段 B：两轮保持前进 + 车头周期左右摆 */
-    phase = (uint8_t)((g->phase_cnt / MS2CYC(SEARCH_FWD_HALF_MS)) & 1);
-    wig   = (phase == 0) ? (int16_t)SEARCH_FWD_AMP * dir
-                         : (int16_t)(-SEARCH_FWD_AMP * dir);
-    *left  = clamp_speed((int16_t)(SLOW_LEFT  + 70 + wig));    /* 约 520 */
-    *right = clamp_speed((int16_t)(SLOW_RIGHT + 80 - wig));    /* 约 580 */
+    /* 阶段 B：短距直行，不摆头（避免和 111 转向抢方向） */
+    *left  = SEARCH_ADV_LEFT;
+    *right = SEARCH_ADV_RIGHT;
 
-    if (++g->phase_cnt >= MS2CYC(SEARCH_FWD_MS))               /* 走完 → 回去原地转 */
+    if (++g->phase_cnt >= MS2CYC(SEARCH_ADV_MS))               /* 走完 → 回去原地转 */
     {
         g->search_phase = 0;
         g->spin_cnt     = 0;
@@ -699,7 +708,7 @@ static void state_update(ctx_t *g, const sense_t *s)
             g->spin_dir   = 0;
             g->spin_cnt   = 0;
             g->spin_limit = (uint16_t)MS2CYC(SEARCH_SPIN_MS_CROSS);
-            g->probe_cnt  = (uint16_t)MS2CYC(CROSS_PROBE_MS);
+            g->cross_suspect = 0;
         }
         else if (from != ST_GAP && from != ST_SEARCH)
         {
@@ -734,8 +743,8 @@ static void state_update(ctx_t *g, const sense_t *s)
             if (from == ST_GAP || from == ST_SEARCH || from == ST_CROSS)
                 g->soft_cnt = (uint8_t)MS2CYC(SOFT_HOLD_MS);
             g->sharp_cnt = 0;
-            g->probe_cnt = 0;              /* 找到线了，取消终点探测 */
             g->line_end  = 0;
+            g->cross_suspect = 0;          /* 转出 111 → 疑似终点作废 */
         }
         else if (g->state == ST_SEARCH)
         {
@@ -810,18 +819,8 @@ static void decide(ctx_t *g, uint8_t idx, int16_t *left, int16_t *right)
         break;
 
     case ST_SEARCH:
-        if (g->probe_cnt > 0)
-        {
-            /* 终点探测：穿过横线后摆头找线，限时 CROSS_PROBE_MS */
-            if (--g->probe_cnt == 0)
-            {
-                g->state = ST_STOP;                          /* 找不到线 → 终点厚带 */
-                *left  = 0;
-                *right = 0;
-                break;
-            }
-        }
-
+        /* ★ 20:15：取消 probe_cnt 限时找线判终点 —— 直角弯退出 111 时只转了约 11°，
+         *   离侧面 90° 的线还差 60~70°（≈600ms），限时必误判。终点只看 111 能否转出去。 */
         if (g->cnt > MS2CYC(SEARCH_MAX_MS))
         {
             /* 单轮搜索超时：短停后反向重启，绝不永久死停 */
@@ -846,9 +845,17 @@ static void decide(ctx_t *g, uint8_t idx, int16_t *left, int16_t *right)
 
     case ST_CROSS:
         move_cross(g, left, right);
-        if (g->cnt > MS2CYC(CROSS_STOP_MS))                  /* 带子极厚 → 直接判终点 */
+        /* ★ 20:15 两段式终点判定（终点检测门限统一 100ms）：
+         *   ① 111 满 CROSS_STOP_MS 100ms → 标记疑似（车还在转，不停车）
+         *   ② 疑似后继续转，满 CROSS_CONFIRM_MS 仍全黑 → 转不出去 = 厚带 → 确认终点
+         *   直角弯会在确认前转出横线，疑似标记随状态切换自动作废。 */
+        if (g->cnt > MS2CYC(CROSS_STOP_MS))
         {
-            g->state = ST_STOP;
+            g->cross_suspect = 1;
+            if (g->cnt > MS2CYC(CROSS_CONFIRM_MS))
+            {
+                g->state = ST_STOP;
+            }
         }
         break;
 
@@ -922,11 +929,25 @@ static void actuate(int16_t left, int16_t right)
 
     MotorTimPwm_SetLeft(left);
     MotorTimPwm_SetRight(right);
-#if CTRL_MODE == 1
-    Mdelay_Lib(PULSE_DRIVE_MS);
-    MotorTimPwm_Stop();
-    Mdelay_Lib(PULSE_GAP_MS);
-#endif
+}
+
+/* ============================ 帧回调（TIM7 中断里调用） ============================ */
+
+/* 控制状态放在文件级，中断回调直接访问 */
+static ctx_t   g;
+static uint8_t g_idx;
+static int16_t g_left, g_right;
+
+/**
+  * @brief  TIM7 帧节拍回调：整个 sense → decide → actuate 都在中断里跑
+  *         ★ 20:22 由主循环轮询改为中断驱动，节拍由硬件保证。
+  *         ⚠ 回调里禁止调 Mdelay_Lib()（重配 SysTick + 阻塞，会拖乱节拍）。
+  */
+static void frame_cb(void)
+{
+    g_idx = sense_read();              /* 1. 采线（3 次多数表决） */
+    decide(&g, g_idx, &g_left, &g_right);   /* 2. 状态机决策 */
+    actuate(g_left, g_right);          /* 3. 下发电机 */
 }
 
 #endif /* CAR_TEST_MODE == 0 */
@@ -1166,10 +1187,6 @@ int main(void)
     }
 #else
     /* ==================== 正式循迹 ==================== */
-    static ctx_t g;
-    uint8_t  idx;
-    int16_t  left = 0, right = 0;
-
     g.state     = ST_TRACK;
     g.cnt       = 0;
     g.last_e    = 0;
@@ -1179,9 +1196,9 @@ int main(void)
     g.spin_dir  = 0;
     g.spin_cnt  = 0;
     g.rest_cnt  = 0;
-    g.probe_cnt = 0;
     g.stable_cnt   = 0;
     g.line_end     = 0;
+    g.cross_suspect = 0;
     g.search_phase = 0;
     g.phase_cnt    = 0;
     g.spin_limit   = (uint16_t)MS2CYC(SEARCH_SPIN_MS_ANGLE);
@@ -1196,15 +1213,15 @@ int main(void)
     MotorTimPwm_Init();         /* TIM3 四路 PWM，初始 0（停） */
     Track_Init();               /* PB6/PE5/PE6 浮空输入 */
 
+    /* ★ 20:22 控制循环搬进 TIM7 中断：帧节拍由硬件保证，不被主循环其它代码拖乱 */
+    TimerCtrl_Init(FRAME_MS);           /* TIM7，1ms 一拍 */
+    TimerCtrl_SetCallback(frame_cb);    /* 每拍执行一次 sense → decide → actuate */
+
     while (1)
     {
-        idx = sense_read();                     /* 1. 采线（多数表决） */
-        decide(&g, idx, &left, &right);         /* 2. 状态机决策 */
-        actuate(left, right);                   /* 3. 下发电机 */
-
-#if CTRL_MODE == 0
-        Mdelay_Lib(FRAME_MS);                   /* PWM 由硬件持续输出，这里只等下一周期 */
-#endif
+        /* 控制全在中断里；主循环空转。
+         * ⚠ 运行期间禁止调 Mdelay_Lib()：它会重配 SysTick 并阻塞等待，
+         *   既拖乱节拍又和中断抢时基。自检模式不受影响（它们不注册回调）。 */
     }
 #endif
 }

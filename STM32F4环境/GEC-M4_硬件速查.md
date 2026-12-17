@@ -195,6 +195,13 @@
       - 离开 `ST_TRACK`（盲区/搜索/横线）期间强制慢速档 + 活动度下限 110，回来后从慢速斜坡回升
       - `e=±1` 只在车身歪 ≈30° 以上才出现 → 自适应档下按急弯处理（不再只认 |e|=2）；`SHARP_HOLD_MS_EFF` 80→**50** 更早进原地转
       - hex：`CAR_TRACK_PWM.hex`（自适应开，Code=3996）、`CAR_TRACK_PWM_NO_ADAPT.hex`（自适应关，Code=3776，A/B 对照）、`CAR_TRACK_PWM_PULSE.hex`（自适应+脉冲，Code=3988），均 0E0W
+    - **★ 2026-12-17 18:10 实测反馈「蛇形弯还是冲出去 / 锐角急弯转不过去 / 断头后找线」→ 三处改动**
+      - **线尾检测 `LINE_END_ENABLE 1`**：连续 010 达 `LINE_END_STABLE_MS 300` 后突现 000 且持续 `LINE_END_MS 120` → 判线尾/折返角 → `move_gap()` **立刻停车**（不再蛇行前冲，冲过顶点就没有回头路），`LINE_END_MS` 后升级搜索。缝隙盲区仅 2.5mm 宽、横向漂过通常 <50ms，120ms 门限可过滤
+      - **搜索顺序反转**（`search_phase`）：先**原地转扫一整圈** `SEARCH_SPIN_MS 1500`（不位移、覆盖 360°，折返/直角弯的线在车后方只有原地转扫得到），转满换向再进**前进摆头** `SEARCH_FWD_MS 2000`；`ST_CROSS→ST_SEARCH` 与超时重启都不再靠 `cnt = FWD+1` 跳阶段，统一重置 `search_phase/phase_cnt`。★ `1500ms` 是按「轮距 15cm、两轮 ±700」估的 ≈一圈，**需按实测标定**
+      - **蛇形档**：`flip_score ≥ ADAPT_FLIP_THR` → 基准降到 `SERP_LEFT 380 / SERP_RIGHT 420`（比 SLOW 更慢），且急弯判定延到 `SERP_SHARP_MS 150`（蛇形里原地转太猛会把车甩出去）；翻转记忆 `ADAPT_FLIP_STEP 40→60`（600ms）、阈值 `80→120`
+      - **折返顶点宽限**：`ST_EDGE`(101) 前 `EDGE_GRACE_MS 200` 只慢速直行不靠线（顶点处两段线靠得近会短暂读到 101）
+      - **`SPEED_PROFILE` 开关**：0 = `BASE 900/1000`（默认）/ 1 = `750/830`（保守，蛇形还冲就烧这个）
+      - hex 0E0W：`CAR_TRACK_PWM.hex` 4196（默认）/ `CAR_TRACK_PWM_SLOWBASE.hex` 4196（保守档）/ `CAR_TRACK_PWM_NO_LINEEND.hex` 4164（线尾检测关）/ `CAR_TRACK_PWM_PULSE.hex` 4192
     - hex（改动前）：`CAR_TRACK_PWM.hex`（连续 PWM，Code=3716）、`CAR_TRACK_PWM_PULSE.hex`（`CTRL_MODE 1`，Code=3704）
   - 旧版（12-16 ~ 12-17 09:50）的 `gap_walk`/`fwd_scan`/`lost_spin`/`CALC_GAP_DIR`/`GAP_TUNE_LEVEL`/`STATE_PREDICT_ENABLE`/`LOST_RESTART_ENABLE` 已在重构中废弃，细节见 `backup/main_legacy_20261217.c`
   - 不能直接用旧脚做硬件 PWM 的原因：PA4/PD6/PD7 在 F407 无定时器复用（仅 PB7=TIM4_CH2）
@@ -264,3 +271,4 @@
 | 2026-12-17 09:50 | 用户问「有没有解决全 0 的状态（三路都没检测到黑线）」→ 复核 `000` 分支，确认四层分级处理已存在（缝隙盲区定向蛇行 400ms → 前进摆头 2s → 捕获软着陆 → 原地旋转摆头），但发现两个残留漏洞并修复：① 6s 超时只 `Stop()`，车静止则探头永远 000 = **永久死停** → 新增 `LOST_RESTART_ENABLE 1`，短停 300ms 后 `lost_cnt` 拉回第 ④ 层起点并反向重启搜索（脉冲模式 3 步）；② 状态机预测只用在 ①② 层，第 ④ 层初始方向仍用旧 `last_side` → 统一改 `CALC_GAP_DIR()`。另加计数饱和防回绕、捕获时清 `rest_cnt`。四份 hex 全部重编 0E0W：3716（默认）/ 3728（强档）/ 3728（脉冲）/ 3436（NO_PREDICT）；source 恢复 STATE_PREDICT 1 / TUNE 1 / CTRL 0 |
 | 2026-12-17 17:35 | **CAR_TRACK_PWM main.c 整体重构**（用户：「黑线宽度小于两路间距、三路红外、双轮前驱、急弯要两轮一起转、111 可能是直角弯前横线不是终点、终点是厚黑带」）：新架构 = `SENSE_TAB[Track_Read()]` 查表解码（8 种组合全覆盖）+ 6 状态显式状态机 + 执行层（连续 PWM / 脉冲步进共用决策层）。记忆变量 4 套合并为 `last_e`+`last_dir`；急弯 `|e|=2` 持续 80ms → **两轮反向原地转**（半径≈0）；111 改为慢速+微摆头探测，判终点两条（111 持续 500ms 全黑 / 穿过横线后摆头搜索 2.5s 仍无线）；传感器 3 次多数表决；`MS2CYC()` 统一两种模式的时间参数。旧版备份 `backup/main_legacy_20261217.c` + `Objects/legacy/`。hex 0E0W：3716（默认）/ 3704（PULSE） |
 | 2026-12-17 17:56 | 用户指出「110/011 永远不会出现」讲绝对了（探头排不垂直于黑线时会出现）→ **修正认知**：探头排与黑线夹角 θ 时相邻探头投影间距 = `1.75·cosθ`，θ<15° 仍 > 线宽 1cm（不出现），θ≳30° 才出现 `e=±1`，θ=90° 三路同时压线=111。结论从「永远不出现」改为「正常循迹不出现，e=±1 = 车身已歪 ≈30° 以上的严重偏航信号」，并据此在自适应档把 `e=±1` 也按急弯处理。同时落地**曲率自适应降速** `CURVE_ADAPT_ENABLE`（活动度漏积分器 + 翻转分，三档基准，降速立即/回升斜坡，`SHARP_HOLD_MS` 80→50）。hex 0E0W：3996（自适应）/ 3776（NO_ADAPT 对照）/ 3988（自适应+脉冲） |
+| 2026-12-17 18:10 | 用户实测反馈「蛇形弯还是容易冲出去；锐角急弯还是不好转过去；折返后断头→找线」→ 落地 ① **线尾检测** `LINE_END_ENABLE`（稳定循迹 300ms 后 000 持续 120ms → 立刻停车，不冲过顶点）② **搜索顺序反转**（先原地转扫一整圈 1500ms 再前进摆头；`search_phase` 取代 `cnt=FWD+1` 跳阶段）③ **蛇形档** `SERP 380/420` + 急弯延到 150ms + 翻转记忆 600ms ④ 折返顶点 `EDGE_GRACE_MS 200` 宽限 ⑤ 新增 `SPEED_PROFILE`（0=900/1000，1=750/830 保守档）。hex 0E0W：4196 / 4196(SLOWBASE) / 4164(NO_LINEEND) / 4192(PULSE)。★ `SEARCH_SPIN_MS 1500` 待按实测标定 |

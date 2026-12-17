@@ -64,8 +64,14 @@
 #define MS2CYC(ms)          (((ms) / CYC_MS) > 0 ? ((ms) / CYC_MS) : 1)
 
 /* ---------- 基础运动 ---------- */
-#define BASE_LEFT           900     /* 左轮直行基准（实测左 90% / 右 100% 才跑直线） */
+#define SPEED_PROFILE       0       /* 0 = 900/1000（当前）/ 1 = 750/830（保守：蛇形还冲就烧这个） */
+#if SPEED_PROFILE == 1
+#define BASE_LEFT           750     /* 左轮直行基准（实测左 90% / 右 100% 才跑直线） */
+#define BASE_RIGHT          830
+#else
+#define BASE_LEFT           900
 #define BASE_RIGHT          1000
+#endif
 #define KP_TURN             400     /* 偏差每 1 档，左右各让 400（合 800 差速） */
 #define SLOW_LEFT           450     /* 慢行基准（盲区/横线/软着陆），保持 90:100 配平 */
 #define SLOW_RIGHT          500
@@ -75,18 +81,34 @@
 #define SHARP_HOLD_MS       80      /* |e|=2 连续 80ms 仍未回正 → 判急弯 */
 #define SPIN_SPEED          750     /* 原地转轮速（千分比） */
 
+/* ---------- 蛇形弯专用（左右来回翻时） ---------- */
+#define SERP_LEFT           380     /* 蛇形档基准：比 SLOW 更慢，留足换向时间 */
+#define SERP_RIGHT          420
+#define SERP_SHARP_MS       150     /* 蛇形里别急着原地转（会甩出去），先差速顶 150ms */
+
 /* ---------- 缝隙盲区（短时 000：黑线窄于探头间距，线卡在 L-C / C-R 之间） ---------- */
 #define GAP_HOLD_MS         400     /* 400ms 内当缝隙盲区：外推 + 定向扫描，不猛转 */
 #define GAP_WIGGLE_AMP      320     /* 扫描摆幅：让探头横向扫过黑线 */
 #define GAP_WIGGLE_MS       50      /* 扫描换向周期 */
 #define GAP_BIAS            200     /* 朝线所在侧的整体偏置 */
 
-/* ---------- 丢线搜索（长时 000） ---------- */
-#define SEARCH_FWD_MS       2000    /* 阶段 A：前进摆头（之字形向前拱） */
+/* ---------- 线尾 / 折返角（2026-12-17 18:10 新增） ----------
+  * 赛道左下是约 134° 锐角折返：车到顶点线就结束，探头读 000，而折返后的线在车**后方**。
+  * 此时绝不能继续往前冲（冲过顶点就没有回头路）→ 稳定循迹后突现 000 且持续 120ms
+  * → 判「线结束/折返」→ 立刻停车 → 原地转扫一整圈找线。
+  * 缝隙盲区只有 2.5mm 宽，横向漂过去通常 <50ms，120ms 门限能把它过滤掉。 */
+#define LINE_END_ENABLE     1
+#define LINE_END_STABLE_MS  300     /* 之前连续 010 达 300ms 才算「稳定循迹」 */
+#define LINE_END_MS         120     /* 稳定循迹后 000 持续 120ms → 判线尾 */
+
+/* ---------- 丢线搜索（长时 000） ----------
+  * ★ 18:10 顺序反转：先原地转扫一整圈（不位移、覆盖 360°），再前进摆头。
+  *   折返角 / 直角弯的线在车后方，只有原地转扫得到；前进摆头只适合「线还在前面」。 */
+#define SEARCH_SPIN_MS      1500    /* 阶段 A：原地转单向时长，≈转满一圈（★需按实测标定） */
+#define SEARCH_SPIN_SPEED   700
+#define SEARCH_FWD_MS       2000    /* 阶段 B：前进摆头（之字形向前拱） */
 #define SEARCH_FWD_AMP      300
 #define SEARCH_FWD_HALF_MS  150     /* 每 150ms 换一次摆头方向 */
-#define SEARCH_SPIN_MS      600     /* 阶段 B：原地转单向 600ms 后反向摆头 */
-#define SEARCH_SPIN_SPEED   700
 #define SEARCH_MAX_MS       6000    /* 单轮搜索上限 6s，超时短停后反向重启 */
 #define SEARCH_REST_MS      300     /* 重启前短停 300ms */
 
@@ -120,8 +142,8 @@
 #define ADAPT_SCORE_SHIFT   5       /* 衰减：score = score*31/32，回正后约 270ms 才回升 */
 #define ADAPT_THR_MID       30      /* 活动度 ≥ 30 → 中速档（|e|=2 一帧即触发） */
 #define ADAPT_THR_SLOW      110     /* 活动度 ≥ 110 → 慢速档（约连续 40ms 偏差） */
-#define ADAPT_FLIP_STEP     40      /* 每次左右翻转加 40，每周期衰减 1（约 400ms 记忆） */
-#define ADAPT_FLIP_THR      80      /* 翻转分 ≥ 80（2 次翻转内）→ 判蛇形，强制慢速 */
+#define ADAPT_FLIP_STEP     60      /* 每次左右翻转加 60，每周期衰减 1（约 600ms 记忆） */
+#define ADAPT_FLIP_THR      120     /* 翻转分 ≥ 120（2 次翻转内）→ 判蛇形，强制蛇形档 */
 #define ADAPT_SCORE_FLOOR   110     /* 离开 ST_TRACK 期间活动度下限，回来后从慢速起步 */
 
 #if CURVE_ADAPT_ENABLE
@@ -129,6 +151,9 @@
 #else
 #define SHARP_HOLD_MS_EFF   SHARP_HOLD_MS
 #endif
+
+/* ---------- 折返顶点：101/111 短时出现不当岔口/终点 ---------- */
+#define EDGE_GRACE_MS       200     /* 101 出现的前 200ms 先慢速直行，别按 last_dir 靠线 */
 
 /* ---------- 传感器 ---------- */
 #define SENSOR_VOTES        3       /* 每周期采样次数（奇数），多数表决抗抖动 */
@@ -182,6 +207,10 @@ typedef struct {
     uint16_t spin_cnt;     /* 单向已转周期数 */
     uint8_t  rest_cnt;     /* 搜索超时后的短停周期数 */
     uint16_t probe_cnt;    /* 穿过横线后的终点探测剩余周期数（>0 表示正在探测） */
+    uint16_t stable_cnt;   /* 连续 010 周期数（判「稳定循迹」，用于线尾检测） */
+    uint8_t  line_end;     /* 1 = 当前这轮 000 判定为线尾 / 折返角 */
+    uint8_t  search_phase; /* 搜索子阶段：0 = 原地转扫圈 / 1 = 前进摆头 */
+    uint16_t phase_cnt;    /* 前进摆头已进行周期数 */
 #if CURVE_ADAPT_ENABLE
     uint16_t score;        /* 偏差活动度（漏积分器）：越大 = 弯越急 */
     uint8_t  flip_score;   /* 左右翻转分：越大 = 越像蛇形弯 */
@@ -255,9 +284,13 @@ static void adapt_update(ctx_t *g, int8_t e)
 
     act = g->score;
 
-    if (act >= ADAPT_THR_SLOW || g->flip_score >= ADAPT_FLIP_THR)
+    if (g->flip_score >= ADAPT_FLIP_THR)
     {
-        target_l = SLOW_LEFT;    target_r = SLOW_RIGHT;     /* 慢速档：蛇形 / 急弯 */
+        target_l = SERP_LEFT;    target_r = SERP_RIGHT;     /* 蛇形档：左右来回翻 */
+    }
+    else if (act >= ADAPT_THR_SLOW)
+    {
+        target_l = SLOW_LEFT;    target_r = SLOW_RIGHT;     /* 慢速档：持续偏差 */
     }
     else if (act >= ADAPT_THR_MID)
     {
@@ -286,11 +319,14 @@ static void move_track(ctx_t *g, int8_t e, int16_t *left, int16_t *right)
     int16_t kp, lim;
     int16_t base_l = BASE_LEFT;
     int16_t base_r = BASE_RIGHT;
+    uint16_t sharp_ms = SHARP_HOLD_MS_EFF;
 
 #if CURVE_ADAPT_ENABLE
     adapt_update(g, e);
     base_l = g->base_l;
     base_r = g->base_r;
+    /* 蛇形弯里原地转太猛会把车甩出去 → 先用差速顶 SERP_SHARP_MS */
+    if (g->flip_score >= ADAPT_FLIP_THR) sharp_ms = SERP_SHARP_MS;
 #endif
 
 #if CURVE_ADAPT_ENABLE
@@ -316,7 +352,7 @@ static void move_track(ctx_t *g, int8_t e, int16_t *left, int16_t *right)
     }
 #endif
 
-    if (g->sharp_cnt >= MS2CYC(SHARP_HOLD_MS_EFF))
+    if (g->sharp_cnt >= MS2CYC(sharp_ms))
     {
         /* 急弯：两轮反向 → 转弯半径≈0，探头原地扫向线所在侧 */
         if (e > 0) { *left =  SPIN_SPEED; *right = -SPIN_SPEED; }   /* 线在右 → 右转 */
@@ -340,21 +376,38 @@ static void move_track(ctx_t *g, int8_t e, int16_t *left, int16_t *right)
 /**
   * @brief  ST_GAP：短时 000（缝隙盲区）。按 last_e 外推 + 朝 last_dir 定向扫描
   *         扫描让探头横向扫过黑线，任一探头压到线立即回到 ST_TRACK
+  *         ★ line_end = 1（稳定循迹后线突然消失 = 线尾 / 折返角）→ 立刻停车，不许再往前冲
   */
 static void move_gap(ctx_t *g, int16_t *left, int16_t *right)
 {
-    uint8_t phase = (uint8_t)(((g->cnt - 1) / MS2CYC(GAP_WIGGLE_MS)) & 1);
-    int16_t hold  = (int16_t)g->last_e * (int16_t)SLOW_KP;      /* 延续上次的纠正趋势 */
-    int16_t bias  = (int16_t)GAP_BIAS * g->last_dir;           /* 朝线所在侧偏置 */
-    int16_t wig   = (phase == 0) ? (int16_t)GAP_WIGGLE_AMP * g->last_dir
-                                 : (int16_t)(-GAP_WIGGLE_AMP * g->last_dir);
+    uint8_t phase;
+    int16_t hold, bias, wig;
+
+#if LINE_END_ENABLE
+    if (g->line_end)
+    {
+        *left  = 0;            /* 线在车后方，冲出去就找不回来了 */
+        *right = 0;
+        return;
+    }
+#endif
+
+    phase = (uint8_t)(((g->cnt - 1) / MS2CYC(GAP_WIGGLE_MS)) & 1);
+    hold  = (int16_t)g->last_e * (int16_t)SLOW_KP;      /* 延续上次的纠正趋势 */
+    bias  = (int16_t)GAP_BIAS * g->last_dir;           /* 朝线所在侧偏置 */
+    wig   = (phase == 0) ? (int16_t)GAP_WIGGLE_AMP * g->last_dir
+                         : (int16_t)(-GAP_WIGGLE_AMP * g->last_dir);
 
     *left  = clamp_speed((int16_t)(SLOW_LEFT  + hold + bias + wig));
     *right = clamp_speed((int16_t)(SLOW_RIGHT - hold - bias - wig));
 }
 
 /**
-  * @brief  ST_SEARCH：长时 000。阶段 A 前进摆头（之字拱），阶段 B 原地转摆头
+  * @brief  ST_SEARCH：长时 000。★ 18:10 顺序反转
+  *         阶段 A（search_phase 0）：原地转扫一整圈 —— 不位移、覆盖 360°，
+  *              折返角 / 直角弯的线在车后方，只有原地转扫得到；
+  *         阶段 B（search_phase 1）：前进摆头（之字拱）—— 覆盖原地转扫不到的前方区域。
+  *         A 转满后换向进 B，B 走完再回 A，直到 SEARCH_MAX_MS 超时重启。
   */
 static void move_search(ctx_t *g, int16_t *left, int16_t *right)
 {
@@ -362,27 +415,35 @@ static void move_search(ctx_t *g, int16_t *left, int16_t *right)
     uint8_t phase;
     int16_t wig;
 
-    if (g->cnt <= MS2CYC(SEARCH_FWD_MS))
+    if (g->search_phase == 0)
     {
-        /* 阶段 A：两轮保持前进 + 车头周期左右摆，覆盖比原地转宽得多的前方区域 */
-        phase = (uint8_t)(((g->cnt - 1) / MS2CYC(SEARCH_FWD_HALF_MS)) & 1);
-        wig   = (phase == 0) ? (int16_t)SEARCH_FWD_AMP * dir
-                             : (int16_t)(-SEARCH_FWD_AMP * dir);
-        *left  = clamp_speed((int16_t)(SLOW_LEFT  + 70 + wig));    /* 约 520 */
-        *right = clamp_speed((int16_t)(SLOW_RIGHT + 80 - wig));    /* 约 580 */
+        if (g->spin_dir == 0) g->spin_dir = dir;
+
+        if (g->spin_dir > 0) { *left =  SEARCH_SPIN_SPEED; *right = -SEARCH_SPIN_SPEED; }
+        else                 { *left = -SEARCH_SPIN_SPEED; *right =  SEARCH_SPIN_SPEED; }
+
+        if (++g->spin_cnt >= MS2CYC(SEARCH_SPIN_MS))     /* 转满一圈 → 换向 + 进前进摆头 */
+        {
+            g->spin_dir     = (int8_t)(-g->spin_dir);
+            g->spin_cnt     = 0;
+            g->search_phase = 1;
+            g->phase_cnt    = 0;
+        }
         return;
     }
 
-    /* 阶段 B：原地转，单向 SEARCH_SPIN_MS 找不到就反向摆头 */
-    if (g->spin_dir == 0) g->spin_dir = dir;
+    /* 阶段 B：两轮保持前进 + 车头周期左右摆 */
+    phase = (uint8_t)((g->phase_cnt / MS2CYC(SEARCH_FWD_HALF_MS)) & 1);
+    wig   = (phase == 0) ? (int16_t)SEARCH_FWD_AMP * dir
+                         : (int16_t)(-SEARCH_FWD_AMP * dir);
+    *left  = clamp_speed((int16_t)(SLOW_LEFT  + 70 + wig));    /* 约 520 */
+    *right = clamp_speed((int16_t)(SLOW_RIGHT + 80 - wig));    /* 约 580 */
 
-    if (g->spin_dir > 0) { *left =  SEARCH_SPIN_SPEED; *right = -SEARCH_SPIN_SPEED; }
-    else                 { *left = -SEARCH_SPIN_SPEED; *right =  SEARCH_SPIN_SPEED; }
-
-    if (++g->spin_cnt >= MS2CYC(SEARCH_SPIN_MS))
+    if (++g->phase_cnt >= MS2CYC(SEARCH_FWD_MS))               /* 走完 → 回去原地转 */
     {
-        g->spin_dir = (int8_t)(-g->spin_dir);
-        g->spin_cnt = 0;
+        g->search_phase = 0;
+        g->spin_cnt     = 0;
+        g->phase_cnt    = 0;
     }
 }
 
@@ -403,10 +464,20 @@ static void move_cross(ctx_t *g, int16_t *left, int16_t *right)
 
 /**
   * @brief  ST_EDGE：101 两侧压线（岔口 / 横线边缘），按 last_dir 温和靠过去
+  *         ★ 折返顶点处两段线靠得近也会短暂读到 101 → 前 EDGE_GRACE_MS 先直行，别靠线
   */
 static void move_edge(ctx_t *g, int16_t *left, int16_t *right)
 {
-    int16_t bias = (int16_t)GAP_BIAS * g->last_dir;
+    int16_t bias;
+
+    if (g->cnt <= MS2CYC(EDGE_GRACE_MS))
+    {
+        *left  = SLOW_LEFT;
+        *right = SLOW_RIGHT;
+        return;
+    }
+
+    bias = (int16_t)GAP_BIAS * g->last_dir;
 
     *left  = clamp_speed((int16_t)(SLOW_LEFT  + bias));
     *right = clamp_speed((int16_t)(SLOW_RIGHT - bias));
@@ -436,10 +507,10 @@ static void state_update(ctx_t *g, const sense_t *s)
     case S_NONE:
         if (from == ST_CROSS)
         {
-            /* 刚穿过横线却无线：线在侧面（直角弯）→ 直接原地转找线，跳过前进摆头，
+            /* 刚穿过横线却无线：线在侧面（直角弯）→ 搜索（现在默认先原地转扫圈），
              * 同时启动终点探测计时：迟迟找不到线说明刚穿过的是终点厚带 */
             g->state     = ST_SEARCH;
-            g->cnt       = (uint16_t)(MS2CYC(SEARCH_FWD_MS) + 1);
+            g->cnt       = 0;
             g->spin_dir  = 0;
             g->spin_cnt  = 0;
             g->probe_cnt = (uint16_t)MS2CYC(CROSS_PROBE_MS);
@@ -448,6 +519,10 @@ static void state_update(ctx_t *g, const sense_t *s)
         {
             g->state = ST_GAP;
             g->cnt   = 0;
+#if LINE_END_ENABLE
+            /* 稳定循迹后线突然消失 → 判线尾 / 折返角（否则才算缝隙盲区） */
+            g->line_end = (g->stable_cnt >= MS2CYC(LINE_END_STABLE_MS)) ? 1 : 0;
+#endif
         }
         break;
 
@@ -474,12 +549,15 @@ static void state_update(ctx_t *g, const sense_t *s)
                 g->soft_cnt = (uint8_t)MS2CYC(SOFT_HOLD_MS);
             g->sharp_cnt = 0;
             g->probe_cnt = 0;              /* 找到线了，取消终点探测 */
+            g->line_end  = 0;
         }
         else if (g->state == ST_SEARCH)
         {
-            g->spin_dir = 0;
-            g->spin_cnt = 0;
-            g->rest_cnt = 0;
+            g->spin_dir     = 0;
+            g->spin_cnt     = 0;
+            g->rest_cnt     = 0;
+            g->search_phase = 0;           /* 先原地转扫圈 */
+            g->phase_cnt    = 0;
         }
         if (g->state != ST_TRACK && g->state != ST_SEARCH) g->cnt = 0;
     }
@@ -511,18 +589,30 @@ static void decide(ctx_t *g, uint8_t idx, int16_t *left, int16_t *right)
     case ST_TRACK:
         g->last_e = s->e;
         if (s->e != 0) g->last_dir = (s->e > 0) ? 1 : -1;   /* 记住线最近在哪侧 */
+        /* 连续 010 计数：够久才算「稳定循迹」，线尾检测要用 */
+        if (s->e == 0) { if (g->stable_cnt < 1000) g->stable_cnt++; }
+        else           { g->stable_cnt = 0; }
         move_track(g, s->e, left, right);
         break;
 
     case ST_GAP:
         move_gap(g, left, right);
-        if (g->cnt > MS2CYC(GAP_HOLD_MS))                   /* 超出盲区窗口 → 真丢线 */
         {
-            g->state    = ST_SEARCH;
-            g->cnt      = 0;
-            g->spin_dir = 0;
-            g->spin_cnt = 0;
-            g->rest_cnt = 0;
+            /* 线尾 / 折返角只等 LINE_END_MS 就升级（已经停车了）；缝隙盲区等满 GAP_HOLD_MS */
+            uint16_t hold_ms = GAP_HOLD_MS;
+#if LINE_END_ENABLE
+            if (g->line_end) hold_ms = LINE_END_MS;
+#endif
+            if (g->cnt > MS2CYC(hold_ms))
+            {
+                g->state        = ST_SEARCH;
+                g->cnt          = 0;
+                g->spin_dir     = 0;
+                g->spin_cnt     = 0;
+                g->rest_cnt     = 0;
+                g->search_phase = 0;
+                g->phase_cnt    = 0;
+            }
         }
         break;
 
@@ -546,10 +636,12 @@ static void decide(ctx_t *g, uint8_t idx, int16_t *left, int16_t *right)
             *right = 0;
             if (++g->rest_cnt >= MS2CYC(SEARCH_REST_MS))
             {
-                g->rest_cnt = 0;
-                g->cnt      = (uint16_t)(MS2CYC(SEARCH_FWD_MS) + 1);
-                g->spin_dir = (g->spin_dir != 0) ? (int8_t)(-g->spin_dir) : 1;
-                g->spin_cnt = 0;
+                g->rest_cnt     = 0;
+                g->cnt          = 0;
+                g->search_phase = 0;                        /* 重新从原地转扫圈开始 */
+                g->phase_cnt    = 0;
+                g->spin_dir     = (g->spin_dir != 0) ? (int8_t)(-g->spin_dir) : 1;
+                g->spin_cnt     = 0;
             }
         }
         else
@@ -653,6 +745,10 @@ int main(void)
     g.spin_cnt  = 0;
     g.rest_cnt  = 0;
     g.probe_cnt = 0;
+    g.stable_cnt   = 0;
+    g.line_end     = 0;
+    g.search_phase = 0;
+    g.phase_cnt    = 0;
 #if CURVE_ADAPT_ENABLE
     g.score      = 0;
     g.flip_score = 0;

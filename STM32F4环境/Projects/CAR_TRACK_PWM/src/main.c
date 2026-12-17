@@ -43,9 +43,12 @@
 #include "motor_pwm_tim.h"
 #include "track.h"
 #include "delay.h"
+#include "led.h"
+#include "beep.h"
 
 /* ============================ 开关 ============================ */
-/* CAR_TEST_MODE : 0 正式循迹 / 1 前进后退自检 / 2 占空比阶梯（1、2 都要架空） */
+/* CAR_TEST_MODE : 0 正式循迹 / 1 前进后退自检 / 2 占空比阶梯 / 3 原地转一圈标定
+ *                 （1、2、3 都要架空） */
 #define CAR_TEST_MODE       0
 /* CTRL_MODE     : 0 连续 PWM（默认）/ 1 脉冲步进（一突一突） */
 #define CTRL_MODE           0
@@ -118,13 +121,16 @@
 
 /* ---------- 丢线搜索（长时 000） ----------
   * ★ 18:10 顺序反转：先原地转扫一整圈（不位移、覆盖 360°），再前进摆头。
-  *   折返角 / 直角弯的线在车后方，只有原地转扫得到；前进摆头只适合「线还在前面」。 */
-#define SEARCH_SPIN_MS      1500    /* 阶段 A：原地转单向时长，≈转满一圈（★需按实测标定） */
+  *   折返角 / 直角弯的线在车后方，只有原地转扫得到；前进摆头只适合「线还在前面」。
+  * ★ 18:29 实测标定（CAR_TEST_MODE 3，±700 两轮反向）：10s 转 3 圈 → 一圈 3333ms，
+  *   角速度 ≈ 108°/s。折算：90° ≈ 833ms、134° 折返 ≈ 1240ms、180° ≈ 1670ms。
+  *   旧值 1500ms 只能转 162°，扫不到车后方 → 这就是折返角找不回线的原因之一。 */
+#define SEARCH_SPIN_MS      3400    /* 阶段 A：原地转单向时长 = 转满一圈（实测 3333ms，留余量） */
 #define SEARCH_SPIN_SPEED   700
 #define SEARCH_FWD_MS       2000    /* 阶段 B：前进摆头（之字形向前拱） */
 #define SEARCH_FWD_AMP      300
 #define SEARCH_FWD_HALF_MS  150     /* 每 150ms 换一次摆头方向 */
-#define SEARCH_MAX_MS       6000    /* 单轮搜索上限 6s，超时短停后反向重启 */
+#define SEARCH_MAX_MS       10000   /* 单轮搜索上限 10s（= 一整圈 3.4s + 前进摆头 2s + 换向余量） */
 #define SEARCH_REST_MS      300     /* 重启前短停 300ms */
 
 /* ---------- 横线 / 终点判别（111 三路全黑） ---------- */
@@ -133,7 +139,7 @@
 #define CROSS_WIGGLE_AMP    150     /* 微小摆头：让探头横向扫，探测横线边界 */
 #define CROSS_WIGGLE_MS     40
 #define CROSS_STOP_MS       500     /* ① 111 持续 500ms 仍全黑（带子极厚）→ 直接判终点 */
-#define CROSS_PROBE_MS      2500    /* ② 穿过横线后摆头搜索 2.5s 仍无线 → 判终点厚带 */
+#define CROSS_PROBE_MS      3600    /* ② 穿过横线后摆头搜索 3.6s（≥一整圈 3.33s）仍无线 → 判终点厚带 */
 #define STOP_RECOVER        0       /* 1 = 停机后重新压到线则恢复循迹（调试用） */
 
 /* ---------- 捕获软着陆（刚找回线，别立刻猛打方向又冲出去） ---------- */
@@ -177,8 +183,20 @@
 #define TEST_SPEED          800
 #define TEST_RUN_MS         2000
 #define TEST_PAUSE_MS       1000
+
+/* ---------- 原地转一圈标定（CAR_TEST_MODE == 3）----------
+  * 目的：标定 SEARCH_SPIN_MS（搜索阶段「原地转扫一整圈」的时长）。
+  * 转速必须和搜索阶段完全一致（两轮反向 ±700），标定出来的圈速才有意义。
+  * 用法：烧进去 → 蜂鸣器短鸣一声开始转 → 转满 TEST_SPIN_MS 自动停 + 长鸣
+  *       → 数这 10s 里车转了几圈 → 一圈时间 = 10s ÷ 圈数
+  *       → 把结果填回 SEARCH_SPIN_MS（填「转满一圈的毫秒数」）。 */
+#define TEST_SPIN_SPEED     700     /* 两轮反向 ±700，与 SEARCH_SPIN_SPEED 一致 */
+#define TEST_SPIN_MS        10000   /* 持续转 10s */
+#define TEST_SPIN_READY_MS  2000    /* 上电后等 2s 再转：留时间摆正车、放开手 */
+#define TEST_SPIN_TICK_MS   250     /* LED 流水节拍，仅用于确认程序在跑 */
 /* ============================================================== */
 
+#if CAR_TEST_MODE == 0
 /* 偏差 / 类别 */
 #define E_NONE              99      /* 该读数无法给出偏差 */
 #define S_LINE              0       /* 有线且可算偏差 */
@@ -234,8 +252,6 @@ typedef struct {
     int16_t  base_r;
 #endif
 } ctx_t;
-
-#if CAR_TEST_MODE == 0
 
 /* ============================ 传感器层 ============================ */
 
@@ -771,8 +787,44 @@ int main(void)
         Mdelay_Lib(2000);
         MotorTimPwm_Stop();     Mdelay_Lib(1000);
     }
+#elif CAR_TEST_MODE == 3
+    /* ====== 原地转一圈标定：两轮反向持续转 TEST_SPIN_MS（架空或放地上都行） ======
+     * 蜂鸣器短鸣 = 开始；LED 流水 = 正在转；长鸣 + 四灯全亮 = 结束。
+     * 数这 10s 转了几圈 → 一圈耗时 = 10s ÷ 圈数 → 填回 SEARCH_SPIN_MS。 */
+    MotorTimPwm_Init();
+    LED_Init();
+    BEEP_Init();
+
+    MotorTimPwm_Stop();
+    LED_AllOff();
+    Mdelay_Lib(TEST_SPIN_READY_MS);            /* 2s 准备：摆正车、松手 */
+
+    BEEP_On();  Mdelay_Lib(200);  BEEP_Off();  /* 短鸣 = 开始转 */
+
+    MotorTimPwm_SetLeft ( TEST_SPIN_SPEED);     /* 两轮反向 → 原地转 */
+    MotorTimPwm_SetRight(-TEST_SPIN_SPEED);
+
+    {
+        uint16_t ticks = (uint16_t)(TEST_SPIN_MS / TEST_SPIN_TICK_MS);
+        uint16_t i;
+        for (i = 0; i < ticks; i++)
+        {
+            LED_AllOff();
+            LED_On((uint8_t)(i & 0x03));        /* 流水灯，确认程序在跑 */
+            Mdelay_Lib(TEST_SPIN_TICK_MS);
+        }
+    }
+
+    MotorTimPwm_Stop();
+    BEEP_On();  Mdelay_Lib(1000);  BEEP_Off(); /* 长鸣 = 结束 */
+    LED_AllOn();
+
+    while (1)                                    /* 结束后一直停着，别再动 */
+    {
+        MotorTimPwm_Stop();
+        Mdelay_Lib(100);
+    }
 #else
-    /* ==================== 正式循迹 ==================== */
     static ctx_t g;
     uint8_t  idx;
     int16_t  left = 0, right = 0;

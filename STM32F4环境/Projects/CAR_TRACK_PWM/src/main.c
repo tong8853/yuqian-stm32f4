@@ -154,10 +154,19 @@
   * ★ 18:10 顺序反转：先原地转扫一整圈（不位移、覆盖 360°），再前进摆头。
   *   折返角 / 直角弯的线在车后方，只有原地转扫得到；前进摆头只适合「线还在前面」。
   * ★ 18:29 实测标定（CAR_TEST_MODE 3，±700 两轮反向）：10s 转 3 圈 → 一圈 3333ms，
-  *   角速度 ≈ 108°/s。折算：90° ≈ 833ms、134° 折返 ≈ 1240ms、180° ≈ 1670ms。
-  *   旧值 1500ms 只能转 162°，扫不到车后方 → 这就是折返角找不回线的原因之一。 */
-#define SEARCH_SPIN_MS      3400    /* 阶段 A：原地转单向时长 = 转满一圈（实测 3333ms，留余量） */
-#define SEARCH_SPIN_SPEED   700
+  *   角速度 ≈ 108°/s。折算：45° ≈ 417ms、90° ≈ 833ms、134° 折返 ≈ 1240ms、180° ≈ 1670ms。
+  *   旧值 1500ms 只能转 162°，扫不到车后方 → 这就是折返角找不回线的原因之一。
+  * ★ 19:58 按「丢线来源」分三档扫角（原先不管什么情况都扫一整圈，普通弯道白白转 3.4s）：
+  *   普通弯道（缝隙超时升级，line_end=0）→ 只扫 45°，线大概率还在前方偏侧，速战速决
+  *   直角弯（刚穿过横线 111）           → 扫 ~108°，线在侧面 90°，留余量
+  *   折返角（稳定循迹后线突然消失）      → 扫一整圈，线在车后方
+  *   渐进升级：阶段 A 扫完没找到 → 进阶段 B 前进摆头 → 再回阶段 A 时一律升到一整圈，
+  *   保证「先快后全」，不会因为首轮范围小就永久丢线。 */
+#define SEARCH_SPIN_MS_NORMAL 420    /* 普通弯道：45°（417ms） */
+#define SEARCH_SPIN_MS_CROSS  1000   /* 直角弯：~108°（线在侧面 90°，留余量） */
+#define SEARCH_SPIN_MS_ANGLE  3400   /* 折返角：一整圈（实测 3333ms，留余量）；也是升级后的上限 */
+#define SEARCH_SPIN_MS       SEARCH_SPIN_MS_ANGLE   /* 兼容旧引用 */
+#define SEARCH_SPIN_SPEED    700
 #define SEARCH_FWD_MS       2000    /* 阶段 B：前进摆头（之字形向前拱） */
 #define SEARCH_FWD_AMP      300
 #define SEARCH_FWD_HALF_MS  150     /* 每 150ms 换一次摆头方向 */
@@ -177,7 +186,7 @@
  *   直角弯的线在侧面 90° → 刚好够；折返角（134°）方向不对，但折返角走的是
  *   LINE_END（000 线尾）那条路，不经过 CROSS_PROBE，不受影响。
  *   若实车在直角弯处被误判终点 → 抬回 1500（约 162°）留余量。 */
-#define CROSS_PROBE_MS      100
+#define CROSS_PROBE_MS      30
 #define STOP_RECOVER        0       /* 1 = 停机后重新压到线则恢复循迹（调试用） */
 
 /* ---------- 捕获软着陆（刚找回线，别立刻猛打方向又冲出去） ---------- */
@@ -318,6 +327,7 @@ typedef struct {
     uint8_t  line_end;     /* 1 = 当前这轮 000 判定为线尾 / 折返角 */
     uint8_t  search_phase; /* 搜索子阶段：0 = 原地转扫圈 / 1 = 前进摆头 */
     uint16_t phase_cnt;    /* 前进摆头已进行周期数 */
+    uint16_t spin_limit;   /* 本轮阶段 A 原地转的周期上限（按丢线来源分档，见 SEARCH_SPIN_MS_*） */
 #if CURVE_ADAPT_ENABLE
     uint16_t score;        /* 偏差活动度（漏积分器）：越大 = 弯越急 */
     uint8_t  flip_score;   /* 左右翻转分：越大 = 越像蛇形弯 */
@@ -566,11 +576,10 @@ static void move_gap(ctx_t *g, int16_t *left, int16_t *right)
 }
 
 /**
-  * @brief  ST_SEARCH：长时 000。★ 18:10 顺序反转
-  *         阶段 A（search_phase 0）：原地转扫一整圈 —— 不位移、覆盖 360°，
-  *              折返角 / 直角弯的线在车后方，只有原地转扫得到；
+  * @brief  ST_SEARCH：长时 000。★ 18:10 顺序反转，19:58 按来源分档扫角
+  *         阶段 A（search_phase 0）：原地转，扫角由 spin_limit 决定（45° / 108° / 一整圈）
   *         阶段 B（search_phase 1）：前进摆头（之字拱）—— 覆盖原地转扫不到的前方区域。
-  *         A 转满后换向进 B，B 走完再回 A，直到 SEARCH_MAX_MS 超时重启。
+  *         A 转满后换向进 B，B 走完再回 A 并把扫角升到一整圈，直到 SEARCH_MAX_MS 超时重启。
   */
 static void move_search(ctx_t *g, int16_t *left, int16_t *right)
 {
@@ -587,7 +596,7 @@ static void move_search(ctx_t *g, int16_t *left, int16_t *right)
         if (g->spin_dir > 0) { *left =  SEARCH_SPIN_SPEED; *right = -SEARCH_SPIN_SPEED; }
         else                 { *left = -SEARCH_SPIN_SPEED; *right =  SEARCH_SPIN_SPEED; }
 
-        if (++g->spin_cnt >= MS2CYC(SEARCH_SPIN_MS))     /* 转满一圈 → 换向 + 进前进摆头 */
+        if (++g->spin_cnt >= g->spin_limit)             /* 本档扫完 → 换向 + 进前进摆头 */
         {
             g->spin_dir     = (int8_t)(-g->spin_dir);
             g->spin_cnt     = 0;
@@ -609,6 +618,8 @@ static void move_search(ctx_t *g, int16_t *left, int16_t *right)
         g->search_phase = 0;
         g->spin_cnt     = 0;
         g->phase_cnt    = 0;
+        /* ★ 渐进升级：首轮小范围没找到，再回来一律扫一整圈 */
+        g->spin_limit   = (uint16_t)MS2CYC(SEARCH_SPIN_MS_ANGLE);
     }
 }
 
@@ -672,13 +683,14 @@ static void state_update(ctx_t *g, const sense_t *s)
     case S_NONE:
         if (from == ST_CROSS)
         {
-            /* 刚穿过横线却无线：线在侧面（直角弯）→ 搜索（现在默认先原地转扫圈），
+            /* 刚穿过横线却无线：线在侧面（直角弯）→ 搜索，扫 ~108°（线在 90° 方向，留余量），
              * 同时启动终点探测计时：迟迟找不到线说明刚穿过的是终点厚带 */
-            g->state     = ST_SEARCH;
-            g->cnt       = 0;
-            g->spin_dir  = 0;
-            g->spin_cnt  = 0;
-            g->probe_cnt = (uint16_t)MS2CYC(CROSS_PROBE_MS);
+            g->state      = ST_SEARCH;
+            g->cnt        = 0;
+            g->spin_dir   = 0;
+            g->spin_cnt   = 0;
+            g->spin_limit = (uint16_t)MS2CYC(SEARCH_SPIN_MS_CROSS);
+            g->probe_cnt  = (uint16_t)MS2CYC(CROSS_PROBE_MS);
         }
         else if (from != ST_GAP && from != ST_SEARCH)
         {
@@ -777,6 +789,13 @@ static void decide(ctx_t *g, uint8_t idx, int16_t *left, int16_t *right)
                 g->rest_cnt     = 0;
                 g->search_phase = 0;
                 g->phase_cnt    = 0;
+                /* ★ 按来源分档：折返角（线在车后方）扫一整圈；普通弯道只扫 45° */
+#if LINE_END_ENABLE
+                g->spin_limit = (uint16_t)MS2CYC(g->line_end ? SEARCH_SPIN_MS_ANGLE
+                                                             : SEARCH_SPIN_MS_NORMAL);
+#else
+                g->spin_limit = (uint16_t)MS2CYC(SEARCH_SPIN_MS_NORMAL);
+#endif
             }
         }
         break;
@@ -807,6 +826,7 @@ static void decide(ctx_t *g, uint8_t idx, int16_t *left, int16_t *right)
                 g->phase_cnt    = 0;
                 g->spin_dir     = (g->spin_dir != 0) ? (int8_t)(-g->spin_dir) : 1;
                 g->spin_cnt     = 0;
+                g->spin_limit   = (uint16_t)MS2CYC(SEARCH_SPIN_MS_ANGLE);  /* 重启一律扫整圈 */
             }
         }
         else
@@ -1155,6 +1175,7 @@ int main(void)
     g.line_end     = 0;
     g.search_phase = 0;
     g.phase_cnt    = 0;
+    g.spin_limit   = (uint16_t)MS2CYC(SEARCH_SPIN_MS_ANGLE);
 #if CURVE_ADAPT_ENABLE
     g.score      = 0;
     g.flip_score = 0;

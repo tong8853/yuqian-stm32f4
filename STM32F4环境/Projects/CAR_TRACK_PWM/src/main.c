@@ -191,6 +191,16 @@
 #define CROSS_TURN_REV       500    /* 内轮反向拉：500 → 切片 5/8 拍，实测连续 */
 #define CROSS_STOP_MS       100     /* ① 疑似门限：111 持续 100ms 仍全黑 → 标记疑似终点 */
 #define CROSS_CONFIRM_MS    400     /* ② 确认门限：疑似后继续转，到 400ms 仍全黑 → 确认终点停机 */
+/* ★ 20:35 新增：退出 111 后的「转向保持」窗口。
+ *   故障现象：急弯处 111 时车没有一直按原方向转，而是开始左右摆头。
+ *   原因：探头排是**一点点**转出横线的，中间必然出现 110/011/101 这类半压线读数，
+ *     于是 state_update() 里 from 已不是 ST_CROSS，下一帧 000 就掉进 ST_GAP，
+ *     被 move_gap() 的 GAP_WIGGLE_AMP 320 / 50ms 摆头接管 —— 方向丢失。
+ *   做法：111 消失后 CROSS_HOLD_MS 内，只要读数不是「正中压线 010」，
+ *     一律维持锁存方向继续转（不进 ST_GAP / ST_EDGE / ST_TRACK）。
+ *     读到 010 = 真的转到线上了 → 立刻回正常循迹。
+ *   时长按实测角速度 ≈108°/s 取 250ms ≈ 27°，足够跨过横线边缘的抖动帧。 */
+#define CROSS_HOLD_MS       250
 /* CROSS_PROBE_MS 已废弃（20:15）：退出 111 后的找线**不再限时**。
  *   原语义「退出 111 后 N ms 找不到线 → 终点」与直角弯冲突：退出 111 时车只转了约 11°，
  *   离侧面 90° 的线还差 60~70°（≈600ms），限时必误判。终点判定改为只看 111 能否转出去。 */
@@ -333,6 +343,12 @@ typedef struct {
     uint16_t stable_cnt;   /* 连续 010 周期数（判「稳定循迹」，用于线尾检测） */
     uint8_t  line_end;     /* 1 = 当前这轮 000 判定为线尾 / 折返角 */
     uint8_t  cross_suspect;/* 1 = 111 已满 CROSS_STOP_MS，疑似终点（等 CROSS_CONFIRM_MS 确认） */
+    int8_t   cross_dir;    /* ★ 进入 111 时**锁存**的转向方向：转弯全程不变，
+                               防止中间半压线读数（110/011）改写 last_dir 把方向翻掉 */
+    uint16_t cross_hold;   /* ★ 退出 111 后剩余的「转向保持」周期数（见 CROSS_HOLD_MS） */
+    uint16_t cross_cnt;    /* ★ **连续 111** 的周期数（终点两段式判定专用）。
+                               不能用 g->cnt：转向保持期间状态仍是 ST_CROSS，
+                               g->cnt 会把「已转出横线」的帧也算进去 → 必然误判终点 */
     uint8_t  search_phase; /* 搜索子阶段：0 = 原地转扫圈 / 1 = 前进摆头 */
     uint16_t phase_cnt;    /* 前进摆头已进行周期数 */
     uint16_t spin_limit;   /* 本轮阶段 A 原地转的周期上限（按丢线来源分档，见 SEARCH_SPIN_MS_*） */
@@ -640,7 +656,11 @@ static void move_search(ctx_t *g, int16_t *left, int16_t *right)
   */
 static void move_cross(ctx_t *g, int16_t *left, int16_t *right)
 {
-    int8_t dir = (g->last_dir != 0) ? g->last_dir : 1;
+    /* ★ 20:35：用**进入 111 时锁存**的 cross_dir，不用 last_dir。
+     *   last_dir 会被转弯途中的半压线读数（110→e=-1、011→e=+1）改写，
+     *   方向可能在转弯中途被翻转 —— 这就是「不一直维持原方向」的另一半原因。 */
+    int8_t dir = (g->cross_dir != 0) ? g->cross_dir
+                                      : ((g->last_dir != 0) ? g->last_dir : 1);
 
     if (dir > 0)                    /* 线在右 → 右转 → 右轮是内轮 */
     {
@@ -692,6 +712,26 @@ static void state_update(ctx_t *g, const sense_t *s)
     }
 #endif
 
+    /* ★ 20:35 转向保持：已退出 111 但仍在 CROSS_HOLD_MS 窗口内。
+     *   探头排是**一点点**转出横线的，中间必然出现 110/011/101/000 抖动帧；
+     *   若照常转移，下一帧 000 就掉进 ST_GAP 被 GAP_WIGGLE 摆头接管 → 方向丢失。
+     *   所以：只要读数不是「正中压线 010」，就原地保持 ST_CROSS 继续按锁存方向转。 */
+    if (from == ST_CROSS && s->kind != S_CROSS && g->cross_hold > 0)
+    {
+        if (s->kind == S_LINE && s->e == 0)
+        {
+            g->cross_hold = 0;                 /* 010 正中压线 = 真转到线上了 → 放行回循迹 */
+        }
+        else
+        {
+            g->cross_hold--;
+            g->cross_cnt  = 0;                 /* 111 已断 → 终点计时清零 */
+            g->cross_suspect = 0;
+            g->cnt++;
+            return;                            /* 状态维持 ST_CROSS，move_cross 继续按 cross_dir 转 */
+        }
+    }
+
     switch (s->kind)
     {
     case S_LINE:
@@ -701,11 +741,11 @@ static void state_update(ctx_t *g, const sense_t *s)
     case S_NONE:
         if (from == ST_CROSS)
         {
-            /* 刚穿过横线却无线：线在侧面（直角弯）→ 搜索，扫 ~108°（线在 90° 方向，留余量），
-             * 同时启动终点探测计时：迟迟找不到线说明刚穿过的是终点厚带 */
+            /* 转向保持已用完仍无线：线在侧面（直角弯）→ 搜索，扫 ~108°。
+             * ★ spin_dir 直接继承 cross_dir：接着原来的转向继续转，不要重新猜方向 */
             g->state      = ST_SEARCH;
             g->cnt        = 0;
-            g->spin_dir   = 0;
+            g->spin_dir   = (g->cross_dir != 0) ? g->cross_dir : 0;
             g->spin_cnt   = 0;
             g->spin_limit = (uint16_t)MS2CYC(SEARCH_SPIN_MS_CROSS);
             g->cross_suspect = 0;
@@ -726,7 +766,12 @@ static void state_update(ctx_t *g, const sense_t *s)
         {
             g->state = ST_CROSS;
             g->cnt   = 0;
+            /* ★ 锁存转向方向：整个 111 期间不再改，防止半压线读数把方向翻掉 */
+            g->cross_dir = (g->last_dir != 0) ? g->last_dir : 1;
+            g->cross_cnt = 0;
         }
+        g->cross_hold = (uint16_t)MS2CYC(CROSS_HOLD_MS);  /* 每帧续期：111 抖动回来也能接上 */
+        g->cross_cnt++;
         break;
 
     default:                /* S_EDGE */
@@ -737,6 +782,13 @@ static void state_update(ctx_t *g, const sense_t *s)
     /* 进入新状态时的收尾 */
     if (g->state != from)
     {
+        /* ★ 20:35：只要离开 ST_CROSS，转向保持窗口和 111 计时一律作废 */
+        if (from == ST_CROSS)
+        {
+            g->cross_hold = 0;
+            g->cross_cnt  = 0;
+        }
+
         if (g->state == ST_TRACK)
         {
             /* 从 000 / 111 / 101 找回线 → 软着陆，避免 KP 一压线就猛打又冲出去 */
@@ -748,7 +800,8 @@ static void state_update(ctx_t *g, const sense_t *s)
         }
         else if (g->state == ST_SEARCH)
         {
-            g->spin_dir     = 0;
+            /* ★ 20:35：spin_dir 若已由 ST_CROSS 继承（cross_dir）就保留，别清零重猜 */
+            if (from != ST_CROSS) g->spin_dir = 0;
             g->spin_cnt     = 0;
             g->rest_cnt     = 0;
             g->search_phase = 0;           /* 先原地转扫圈 */
@@ -845,14 +898,13 @@ static void decide(ctx_t *g, uint8_t idx, int16_t *left, int16_t *right)
 
     case ST_CROSS:
         move_cross(g, left, right);
-        /* ★ 20:15 两段式终点判定（终点检测门限统一 100ms）：
-         *   ① 111 满 CROSS_STOP_MS 100ms → 标记疑似（车还在转，不停车）
-         *   ② 疑似后继续转，满 CROSS_CONFIRM_MS 仍全黑 → 转不出去 = 厚带 → 确认终点
-         *   直角弯会在确认前转出横线，疑似标记随状态切换自动作废。 */
-        if (g->cnt > MS2CYC(CROSS_STOP_MS))
+        /* ★ 20:35：终点两段式判定改用 cross_cnt（**连续 111** 的帧数），不再用 g->cnt。
+         *   原因：转向保持期间状态仍是 ST_CROSS，g->cnt 会把「已转出横线」的帧也算进去，
+         *   直角弯必然被误判成终点厚带。cross_cnt 在 111 一断就清零。 */
+        if (g->cross_cnt > MS2CYC(CROSS_STOP_MS))
         {
             g->cross_suspect = 1;
-            if (g->cnt > MS2CYC(CROSS_CONFIRM_MS))
+            if (g->cross_cnt > MS2CYC(CROSS_CONFIRM_MS))
             {
                 g->state = ST_STOP;
             }
@@ -1199,6 +1251,9 @@ int main(void)
     g.stable_cnt   = 0;
     g.line_end     = 0;
     g.cross_suspect = 0;
+    g.cross_dir     = 0;           /* 首次进 111 时由 last_dir 锁存 */
+    g.cross_hold    = 0;
+    g.cross_cnt     = 0;
     g.search_phase = 0;
     g.phase_cnt    = 0;
     g.spin_limit   = (uint16_t)MS2CYC(SEARCH_SPIN_MS_ANGLE);

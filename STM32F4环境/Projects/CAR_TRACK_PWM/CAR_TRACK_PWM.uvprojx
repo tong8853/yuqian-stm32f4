@@ -890,6 +890,16 @@
               <FileType>5</FileType>
               <FilePath>..\..\Libraries\HARDWARE\motor_pwm_tim.h</FilePath>
             </File>
+            <File>
+              <FileName>timer_ctrl.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\Libraries\HARDWARE\timer_ctrl.c</FilePath>
+            </File>
+            <File>
+              <FileName>timer_ctrl.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\Libraries\HARDWARE\timer_ctrl.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

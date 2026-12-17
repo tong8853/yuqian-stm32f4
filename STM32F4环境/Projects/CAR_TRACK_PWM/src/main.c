@@ -48,7 +48,8 @@
 
 /* ============================ 开关 ============================ */
 /* CAR_TEST_MODE : 0 正式循迹 / 1 前进后退自检 / 2 占空比阶梯 / 3 原地转一圈标定
- *                 / 4 内轮反转自检 / 5 反转死区门限扫描（1、2、4、5 要架空；3 架空或放地上都行） */
+ *                 / 4 内轮反转自检 / 5 反转死区门限扫描 / 6 前进门限扫描
+ *                 （1、2、4、5、6 要架空；3 架空或放地上都行） */
 #define CAR_TEST_MODE       0
 /* CTRL_MODE     : 0 连续 PWM（默认）/ 1 脉冲步进（一突一突） */
 #define CTRL_MODE           0
@@ -99,19 +100,25 @@
 #define SERP_REVERSE_GAIN    100    /* 蛇形档每档额外反转量（小一点，防甩尾） */
 #define SERP_INNER_REV_MAX   250    /* 蛇形档内轮反转上限 */
 
-/* ---------- 电机起转死区补偿（2026-12-17 18:45 新增）----------
-  * ★ 实测：占空比低于 800（80%）电机不转，只嗡嗡响。
-  *   → 内轮反转**不能**靠「调小占空比」做比例控制：250/400 这种小幅值整段落在死区里，
-  *     表现就是「内轮不反转」（18:41 实测确认）。
-  * 做法：反转一律用固定幅值 REV_DUTY_MIN（必须 > 死区）输出，用**时间切片**调平均量：
-  *   每个切片周期（REV_SLICE_CYC 个决策周期）里，只有 on 个周期输出 -REV_DUTY_MIN，
-  *   其余周期输出 0（内轮停）。平均力矩 ≈ 目标反转量，且每次出力都真能起转。
-  * 注意：两轮同时反向的原地转（SPIN_SPEED 750 / SEARCH_SPIN_SPEED 700）实测能转，
-  *   且 SEARCH_SPIN_MS 是按 700 标定的 → 那条路径**不**做切片，改动它会破坏标定。 */
+/* ---------- 电机起转死区补偿（2026-12-17 18:45 新增，19:05 通用化）----------
+  * ★ 实测（CAR_TEST_MODE 5，架空）：反转 300/500 不转，700 起转，780/800/850/1000 都能转
+  *   → 死区上限在 500~700 之间。之前内轮反转量 250/400（蛇形档 100~250）整段落在死区里，
+  *     表现就是「内轮不反转」（18:41 实测确认）。同理，慢速档 380~580 也可能整档停转。
+  * 做法：低于死区的占空比一律改用**固定幅值 + 时间切片**输出 ——
+  *   每个切片周期（REV_SLICE_CYC 个决策周期）里只有 on 拍输出 ±DUTY_MIN，其余拍输出 0。
+  *   平均力矩 ≈ 目标值，且每次出力都真能起转。
+  *   19:00 实测：850 幅值 × 3/8 拍（平均 250）确实能一顿一顿后退 → 方案成立。
+  * 两条**不**做补偿的路径（幅值已实测可转，且 SEARCH_SPIN_MS 按 700 标定，
+  * 切片会破坏标定）：move_track 的原地转、move_search 阶段 A 的原地转扫圈。 */
 #define REV_DEADZONE_COMP   1
-#define REV_DUTY_MIN        850   /* 反转输出幅值下限，必须高于实测死区 800 */
+#define REV_DUTY_MIN        850   /* 反转输出幅值，必须高于实测死区（700 起转，留余量） */
 #define REV_SLICE_CYC       8     /* 切片周期 = 8 个决策周期（连续模式 = 80ms） */
 #define REV_MIN_AVG         120   /* 平均反转量低于此值就不反转（内轮停转即可），避免无意义抖动 */
+
+/* 前进方向死区补偿：慢速档（380~580）低于 FWD_DUTY_MIN 时改用切片输出 */
+#define FWD_DEADZONE_COMP   1
+#define FWD_DUTY_MIN        850   /* 前进切片幅值（与反转同门限，保守取同值） */
+#define FWD_MIN_AVG         120   /* 前进平均量低于此值直接停转 */
 
 /* ---------- 蛇形弯专用（左右来回翻时） ---------- */
 #define SERP_LEFT           380     /* 蛇形档基准：比 SLOW 更慢，留足换向时间 */
@@ -235,6 +242,15 @@
 #define TEST_DZ_STEP_MS     2000
 #define TEST_DZ_PAUSE_MS    1000
 #define TEST_DZ_SLICE_CYC   8       /* 与 REV_SLICE_CYC 一致 */
+
+/* ---------- 前进门限扫描（CAR_TEST_MODE == 6）----------
+  * 反转实测 700 起转（300/500 不转）。前进方向门限未知，但慢速档 380~580 很可能
+  * 整档落在死区里 —— 那样「降速」就是假的，车在缝隙/横线/蛇形里其实是停着等。
+  * 档 1~6：两轮同向前进 300/500/700/800/850/1000，看哪一档开始转。
+  * 档 7~8：切片补偿（850 幅值 × 3/8、5/8 拍），验证前进切片也成立。
+  * LED 亮第 n 颗 = 第 n 档（n>4 循环）；每档 2s，档间隔 1s。 */
+#define TEST_FD_STEP_MS     2000
+#define TEST_FD_PAUSE_MS    1000
 /* ============================================================== */
 
 #if CAR_TEST_MODE == 0
@@ -320,10 +336,13 @@ static uint8_t sense_read(void)
 /* ============================ 决策层 ============================ */
 
 /* 内轮「平均反转量」请求：move_track() 写入，actuate() 用时间切片兑现。
- * 直接写负占空比会掉进 800 以下死区转不动，所以这里只存「想要多少平均反转」。 */
+ * 直接写负占空比会掉进死区转不动，所以这里只存「想要多少平均反转」。 */
 static int16_t g_rev_l = 0;
 static int16_t g_rev_r = 0;
 static uint8_t g_rev_tick = 0;       /* 切片相位 0..REV_SLICE_CYC-1 */
+/* 1 = 本周期跳过死区补偿。原地转路径（SPIN_SPEED 750 / SEARCH_SPIN_SPEED 700）
+ * 幅值已实测可转，且 SEARCH_SPIN_MS 是按 700 标定的，切片会破坏标定 → 必须绕过 */
+static uint8_t g_dz_bypass = 0;
 
 static int16_t clamp_speed(int16_t v)
 {
@@ -432,7 +451,9 @@ static void move_track(ctx_t *g, int8_t e, int16_t *left, int16_t *right)
 
     if (g->sharp_cnt >= MS2CYC(sharp_ms))
     {
-        /* 急弯：两轮反向 → 转弯半径≈0，探头原地扫向线所在侧 */
+        /* 急弯：两轮反向 → 转弯半径≈0，探头原地扫向线所在侧。
+         * ★ 幅值 750 已实测可转，且不参与死区切片（见 g_dz_bypass） */
+        g_dz_bypass = 1;
         if (e > 0) { *left =  SPIN_SPEED; *right = -SPIN_SPEED; }   /* 线在右 → 右转 */
         else       { *left = -SPIN_SPEED; *right =  SPIN_SPEED; }   /* 线在左 → 左转 */
         return;
@@ -544,6 +565,8 @@ static void move_search(ctx_t *g, int16_t *left, int16_t *right)
     {
         if (g->spin_dir == 0) g->spin_dir = dir;
 
+        /* ★ 原地转幅值 700 已实测可转且 SEARCH_SPIN_MS 按它标定 → 跳过死区切片 */
+        g_dz_bypass = 1;
         if (g->spin_dir > 0) { *left =  SEARCH_SPIN_SPEED; *right = -SEARCH_SPIN_SPEED; }
         else                 { *left = -SEARCH_SPIN_SPEED; *right =  SEARCH_SPIN_SPEED; }
 
@@ -798,28 +821,31 @@ static void decide(ctx_t *g, uint8_t idx, int16_t *left, int16_t *right)
 
 /* ============================ 执行层 ============================ */
 
-#if REV_DEADZONE_COMP
 /**
-  * @brief  内轮反转的死区补偿：把「平均反转量」换算成时间切片输出
-  *         电机 < 800 不转，所以反转一律用 REV_DUTY_MIN 幅值输出，
-  *         用「一个切片周期里反转几拍」来调平均力矩。
-  * @param  avg   想要的平均反转量（千分比），0 = 不反转
-  * @retval 本周期该写给电机的值（0 或 -REV_DUTY_MIN）
+  * @brief  死区补偿：把「想要的平均占空比」换算成时间切片输出
+  *         电机低于死区不转，所以小幅值一律用固定幅值 duty_min 输出，
+  *         用「一个切片周期里出力几拍」来调平均力矩。
+  * @param  avg       想要的平均值（带符号，千分比）
+  * @param  duty_min  切片用的固定幅值（必须高于实测死区）
+  * @param  min_avg   平均量低于此值直接停转（避免无意义抖动）
+  * @retval 本周期该写给电机的值（0 或 ±duty_min）
   */
-static int16_t rev_slice(int16_t avg)
+static int16_t dz_slice(int16_t avg, int16_t duty_min, int16_t min_avg)
 {
     uint16_t on;
+    int16_t  mag = (int16_t)((avg < 0) ? -avg : avg);
+    int16_t  sgn = (int16_t)((avg < 0) ? -1 : 1);
 
-    if (avg < REV_MIN_AVG) return 0;                /* 太小：不反转，内轮停转即可 */
+    if (mag < min_avg)  return 0;                  /* 太小：停转 */
+    if (mag >= duty_min) return avg;               /* 本来就能转：原样输出 */
 
-    /* on = avg / REV_DUTY_MIN × REV_SLICE_CYC，四舍五入，夹到 1..REV_SLICE_CYC */
-    on = (uint16_t)(((uint32_t)avg * REV_SLICE_CYC + (REV_DUTY_MIN / 2)) / REV_DUTY_MIN);
-    if (on < 1)                on = 1;
-    if (on > REV_SLICE_CYC)    on = REV_SLICE_CYC;
+    /* on = mag / duty_min × REV_SLICE_CYC，四舍五入，夹到 1..REV_SLICE_CYC */
+    on = (uint16_t)(((uint32_t)mag * REV_SLICE_CYC + (duty_min / 2)) / duty_min);
+    if (on < 1)             on = 1;
+    if (on > REV_SLICE_CYC) on = REV_SLICE_CYC;
 
-    return (g_rev_tick < on) ? (int16_t)(-REV_DUTY_MIN) : 0;
+    return (g_rev_tick < on) ? (int16_t)(sgn * duty_min) : 0;
 }
-#endif
 
 /**
   * @brief  把决策结果下发给电机
@@ -828,12 +854,24 @@ static int16_t rev_slice(int16_t avg)
   */
 static void actuate(int16_t left, int16_t right)
 {
+#if REV_DEADZONE_COMP || FWD_DEADZONE_COMP
+    if (!g_dz_bypass)
+    {
 #if REV_DEADZONE_COMP
-    if (g_rev_l > 0) left  = rev_slice(g_rev_l);
-    if (g_rev_r > 0) right = rev_slice(g_rev_r);
-    g_rev_l = 0;
-    g_rev_r = 0;
-    g_rev_tick = (uint8_t)((g_rev_tick + 1) % REV_SLICE_CYC);
+        /* 内轮反转：move_track 已把反转需求记到 g_rev_*，这里兑现成切片 */
+        if (g_rev_l > 0) left  = dz_slice((int16_t)(-g_rev_l), REV_DUTY_MIN, REV_MIN_AVG);
+        if (g_rev_r > 0) right = dz_slice((int16_t)(-g_rev_r), REV_DUTY_MIN, REV_MIN_AVG);
+#endif
+#if FWD_DEADZONE_COMP
+        /* 前进慢速档：低于死区时同样切片，别整档停转 */
+        if (left  > 0) left  = dz_slice(left,  FWD_DUTY_MIN, FWD_MIN_AVG);
+        if (right > 0) right = dz_slice(right, FWD_DUTY_MIN, FWD_MIN_AVG);
+#endif
+    }
+    g_rev_l     = 0;
+    g_rev_r     = 0;
+    g_dz_bypass = 0;
+    g_rev_tick  = (uint8_t)((g_rev_tick + 1) % REV_SLICE_CYC);
 #endif
 
     MotorTimPwm_SetLeft(left);
@@ -1017,6 +1055,58 @@ int main(void)
                 Mdelay_Lib(FRAME_MS);
             }
             MotorTimPwm_Stop(); Mdelay_Lib(TEST_DZ_PAUSE_MS);
+        }
+    }
+
+    BEEP_On(); Mdelay_Lib(1000); BEEP_Off();       /* 长鸣 = 结束 */
+    LED_AllOn();
+
+    while (1)
+    {
+        MotorTimPwm_Stop();
+        Mdelay_Lib(100);
+    }
+#elif CAR_TEST_MODE == 6
+    /* ====== 前进门限扫描（架空）======
+     * 档 1~6：两轮同向前进 300 → 1000 逐档加，看哪一档开始转。
+     * 档 7~8：850 幅值切片 3/8、5/8 拍，验证前进切片也成立。 */
+    MotorTimPwm_Init();
+    LED_Init();
+    BEEP_Init();
+    LED_AllOff();
+    Mdelay_Lib(2000);                              /* 准备：架空、摆正 */
+    {
+        static const int16_t fd_step[6] = { 300, 500, 700, 800, 850, 1000 };
+        uint8_t step;
+
+        for (step = 0; step < 6; step++)
+        {
+            BEEP_On(); Mdelay_Lib(150); BEEP_Off();
+            LED_AllOff(); LED_On((uint8_t)(step & 0x03));
+            MotorTimPwm_SetLeft ( fd_step[step]);
+            MotorTimPwm_SetRight( fd_step[step]);
+            Mdelay_Lib(TEST_FD_STEP_MS);
+            MotorTimPwm_Stop(); Mdelay_Lib(TEST_FD_PAUSE_MS);
+        }
+
+        /* 档 7 / 8：时间切片 */
+        for (step = 0; step < 2; step++)
+        {
+            uint16_t on = (step == 0) ? 3 : 5;      /* 平均 250 / 500 */
+            uint16_t t;
+            uint16_t ticks = (uint16_t)(TEST_FD_STEP_MS / FRAME_MS);
+
+            BEEP_On(); Mdelay_Lib(150); BEEP_Off();
+            LED_AllOff(); LED_On((uint8_t)(step & 0x03));
+
+            for (t = 0; t < ticks; t++)
+            {
+                int16_t v = ((t % TEST_DZ_SLICE_CYC) < on) ? 850 : 0;
+                MotorTimPwm_SetLeft (v);
+                MotorTimPwm_SetRight(v);
+                Mdelay_Lib(FRAME_MS);
+            }
+            MotorTimPwm_Stop(); Mdelay_Lib(TEST_FD_PAUSE_MS);
         }
     }
 
